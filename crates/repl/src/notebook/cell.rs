@@ -12,7 +12,7 @@ use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
 use settings::Settings as _;
-use ui::{CommonAnimationExt, IconButtonShape, prelude::*};
+use ui::{CommonAnimationExt, IconButtonShape, prelude::*, utils::WithRemSize};
 use util::ResultExt;
 use zed_actions::notebook::InterruptKernel;
 
@@ -647,6 +647,8 @@ impl Render for MarkdownCell {
         // Preview mode - show rendered markdown
 
         let style = MarkdownStyle::themed(MarkdownFont::Preview, window, cx);
+        let markdown_font_size =
+            theme_settings::ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
 
         v_flex()
             .size_full()
@@ -675,7 +677,10 @@ impl Render for MarkdownCell {
                                 window.focus(&this.editor.focus_handle(cx), cx);
                                 cx.notify();
                             }))
-                            .child(MarkdownElement::new(self.markdown.clone(), style)),
+                            .child(
+                                WithRemSize::new(markdown_font_size)
+                                    .child(MarkdownElement::new(self.markdown.clone(), style)),
+                            ),
                     ),
             )
             .children(self.cell_position_spacer(false, window, cx))
