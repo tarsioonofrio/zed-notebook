@@ -1,5 +1,5 @@
 mod native_kernel;
-use std::{fmt::Debug, future::Future, path::PathBuf, sync::Arc};
+use std::{fmt::Debug, future::Future, path::PathBuf};
 
 use futures::{channel::mpsc, future::Shared};
 use gpui::{App, Entity, Task, Window};
@@ -406,247 +406,9 @@ fn extract_environment_kind(toolchain_json: &serde_json::Value) -> Option<String
     Some(label.to_string())
 }
 
-/// Builds the kernel specification for a Python interpreter discovered on
-/// disk, following the same conventions as toolchain-backed environments
-/// (argv, display name, and the `PATH`/`VIRTUAL_ENV` variables the kernel
-/// inherits).
-pub(crate) fn python_environment_kernel_specification(
-    name: String,
-    python_path: PathBuf,
-    environment_kind: Option<String>,
-    has_ipykernel: bool,
-) -> PythonEnvKernelSpecification {
-    let mut env = HashMap::new();
-    if let Some(python_bin_dir) = python_path.parent() {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            let mut paths = std::env::split_paths(&path_var).collect::<Vec<_>>();
-            paths.insert(0, python_bin_dir.to_path_buf());
-            if let Ok(new_path) = std::env::join_paths(paths) {
-                env.insert("PATH".to_string(), new_path.to_string_lossy().to_string());
-            }
-        }
-
-        if let Some(venv_root) = python_bin_dir.parent() {
-            env.insert(
-                "VIRTUAL_ENV".to_string(),
-                venv_root.to_string_lossy().to_string(),
-            );
-        }
-    }
-
-    let python_path_string = python_path.to_string_lossy().into_owned();
-    let kernelspec = JupyterKernelspec {
-        argv: vec![
-            python_path_string,
-            "-m".to_string(),
-            "ipykernel_launcher".to_string(),
-            "-f".to_string(),
-            "{connection_file}".to_string(),
-        ],
-        display_name: name.clone(),
-        language: "python".to_string(),
-        interrupt_mode: None,
-        metadata: None,
-        env: Some(env),
-    };
-
-    PythonEnvKernelSpecification {
-        name,
-        path: python_path,
-        kernelspec,
-        has_ipykernel,
-        environment_kind,
-    }
-}
-
-/// Probes a virtual environment interpreter for `ipykernel` and builds its
-/// kernel specification. The caller decides which interpreter is closest to
-/// the notebook; this only makes the specification usable by the kernel picker.
-pub(crate) async fn probe_python_environment_interpreter(
-    interpreter: PathBuf,
-    environment_kind: Option<String>,
-) -> PythonEnvKernelSpecification {
-    let interpreter_string = interpreter.to_string_lossy().into_owned();
-    // The version is printed before the import so it is still reported when
-    // `ipykernel` is missing and the command exits with an error.
-    let probe = util::command::new_command(&interpreter_string)
-        .args([
-            "-c",
-            "import sys; print('.'.join(map(str, sys.version_info[:3]))); import ipykernel",
-        ])
-        .output()
-        .await
-        .ok();
-    let has_ipykernel = probe
-        .as_ref()
-        .is_some_and(|output| output.status.success());
-    let version = probe.and_then(|output| {
-        String::from_utf8(output.stdout)
-            .ok()?
-            .lines()
-            .next()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty())
-    });
-
-    let environment_label = match (version, environment_kind.as_deref()) {
-        (Some(version), Some(kind)) => format!("Python {version} ({kind})"),
-        (Some(version), None) => format!("Python {version}"),
-        (None, Some(kind)) => format!("Python ({kind})"),
-        (None, None) => "Python".to_string(),
-    };
-    python_environment_kernel_specification(
-        environment_label,
-        interpreter,
-        environment_kind,
-        has_ipykernel,
-    )
-}
-
-/// How long the remote server gets to list Python environments before the
-/// directly probed ones are used alone. The listing can stall indefinitely on
-/// hosts where the server's shell environment capture never finishes.
-const REMOTE_TOOLCHAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-const REMOTE_PYTHON_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-fn remote_python_probe_script(notebook_directory: &str) -> String {
-    let directory = shlex::try_quote(notebook_directory)
-        .map(|quoted| quoted.into_owned())
-        .unwrap_or_else(|_| "'.'".to_string());
-    format!(
-        r#"probe() {{
-  python="$1"
-  [ -x "$python" ] || return 0
-  version=$("$python" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null) || return 0
-  if "$python" -c 'import ipykernel' >/dev/null 2>&1; then ipykernel=1; else ipykernel=0; fi
-  printf 'ZED_PYTHON\t%s\t%s\t%s\t%s\n' "$python" "$version" "$ipykernel" "$2"
-}}
-directory={directory}
-while :; do
-  for name in .venv venv; do probe "$directory/$name/bin/python" "$name"; done
-  [ "$directory" = "/" ] && break
-  directory=$(dirname "$directory")
-done
-for name in python3 python; do
-  found=$(command -v "$name" 2>/dev/null) && probe "$found" system
-done
-[ -n "$CONDA_PREFIX" ] && probe "$CONDA_PREFIX/bin/python" conda
-base=$(conda info --base 2>/dev/null) && roots="$base"
-for root in "$HOME/mambaforge" "$HOME/miniforge3" "$HOME/miniconda3" "$HOME/anaconda3" "$HOME/micromamba" /opt/conda; do
-  roots="$roots
-$root"
-done
-printf '%s\n' "$roots" | awk 'NF && !seen[$0]++' | while IFS= read -r root; do
-  probe "$root/bin/python" conda
-  for environment in "$root"/envs/*/; do probe "${{environment}}bin/python" "conda:$(basename "$environment")"; done
-done
-for version in "$HOME"/.pyenv/versions/*/; do probe "${{version}}bin/python" "pyenv:$(basename "$version")"; done
-exit 0
-"#
-    )
-}
-
-fn parse_remote_python_probe_output(output: &str) -> Vec<SshRemoteKernelSpecification> {
-    let mut seen = collections::HashSet::default();
-    let mut specifications = Vec::new();
-    for line in output.lines() {
-        let mut fields = line.split('\t');
-        if fields.next() != Some("ZED_PYTHON") {
-            continue;
-        }
-        let (Some(path), Some(version), Some(has_ipykernel), Some(kind)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        if has_ipykernel != "1" || !seen.insert(path.to_string()) {
-            continue;
-        }
-        let display_name = format!("Python {version} ({kind})");
-        specifications.push(SshRemoteKernelSpecification {
-            name: format!("Remote {display_name}"),
-            path: SharedString::from(path.to_string()),
-            kernelspec: JupyterKernelspec {
-                argv: vec![
-                    path.to_string(),
-                    "-m".to_string(),
-                    "ipykernel_launcher".to_string(),
-                    "-f".to_string(),
-                    "{connection_file}".to_string(),
-                ],
-                display_name,
-                language: "python".to_string(),
-                interrupt_mode: None,
-                metadata: None,
-                env: None,
-            },
-        });
-    }
-    specifications
-}
-
-/// Finds Python environments that have `ipykernel` on the remote host by
-/// running a probe script there, nearest virtual environment first. This does
-/// not depend on the remote server's toolchain listing.
-fn probe_remote_python_environments(
-    project: &Entity<Project>,
-    notebook_directory: PathBuf,
-    cx: &App,
-) -> Task<Vec<SshRemoteKernelSpecification>> {
-    let Some(remote_client) = project.read(cx).remote_client() else {
-        return Task::ready(Vec::new());
-    };
-    let script = remote_python_probe_script(&notebook_directory.to_string_lossy());
-    let command = remote_client.read(cx).build_command(
-        Some("bash".to_string()),
-        &["-lc".to_string(), script],
-        &HashMap::default(),
-        None,
-        None,
-        remote::Interactive::No,
-    );
-    let command = match command {
-        Ok(command) => command,
-        Err(error) => {
-            log::warn!("remote python probe: could not build the ssh command: {error:#}");
-            return Task::ready(Vec::new());
-        }
-    };
-    let timer = cx.background_executor().timer(REMOTE_PYTHON_PROBE_TIMEOUT);
-    cx.background_spawn(async move {
-        let mut command_builder = util::command::new_command(&command.program);
-        command_builder.args(&command.args).envs(&command.env);
-        let output = smol::future::or(
-            async { command_builder.output().await.map_err(anyhow::Error::from) },
-            async {
-                timer.await;
-                Err(anyhow::anyhow!("timed out"))
-            },
-        )
-        .await;
-        match output {
-            Ok(output) => {
-                let specifications =
-                    parse_remote_python_probe_output(&String::from_utf8_lossy(&output.stdout));
-                log::info!(
-                    "remote python probe found {} environments with ipykernel",
-                    specifications.len()
-                );
-                specifications
-            }
-            Err(error) => {
-                log::warn!("remote python probe failed: {error:#}");
-                Vec::new()
-            }
-        }
-    })
-}
-
 pub fn python_env_kernel_specifications(
     project: &Entity<Project>,
     worktree_id: WorktreeId,
-    relative_path: Arc<RelPath>,
     cx: &mut App,
 ) -> impl Future<Output = Result<Vec<KernelSpecification>>> + use<> {
     let python_language = LanguageName::new_static("Python");
@@ -665,7 +427,7 @@ pub fn python_env_kernel_specifications(
     let toolchains = project.read(cx).available_toolchains(
         ProjectPath {
             worktree_id,
-            path: relative_path.clone(),
+            path: RelPath::empty_arc(),
         },
         python_language,
         cx,
@@ -676,60 +438,18 @@ pub fn python_env_kernel_specifications(
         .worktree_for_id(worktree_id, cx)
         .map(|w| w.read(cx).abs_path());
 
-    let remote_probe = if is_remote && wsl_distro.is_none() {
-        let is_single_file = project
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-            .is_some_and(|worktree| worktree.read(cx).is_single_file());
-        worktree_root_path.as_ref().map(|root| {
-            let notebook_directory = if is_single_file {
-                root.parent().unwrap_or(root.as_ref()).to_path_buf()
-            } else {
-                relative_path
-                    .parent()
-                    .map(|parent| root.join(parent.as_std_path()))
-                    .unwrap_or_else(|| root.to_path_buf())
-            };
-            probe_remote_python_environments(project, notebook_directory, cx)
-        })
-    } else {
-        None
-    };
-
     let background_executor = cx.background_executor().clone();
 
     async move {
-        let probed_remote_specifications = match remote_probe {
-            Some(probe) => probe.await,
-            None => Vec::new(),
-        };
-
-        let toolchains = if is_remote {
-            let timeout = background_executor.timer(REMOTE_TOOLCHAIN_TIMEOUT);
-            smol::future::or(toolchains, async {
-                timeout.await;
-                log::warn!(
-                    "listing remote python environments timed out; using the probed ones"
-                );
-                None
-            })
-            .await
-        } else {
-            toolchains.await
-        };
-
         let (toolchains, user_toolchains) = if let Some(Toolchains {
             toolchains,
             root_path: _,
             user_toolchains,
-        }) = toolchains
+        }) = toolchains.await
         {
             (toolchains, user_toolchains)
         } else {
-            return Ok(probed_remote_specifications
-                .into_iter()
-                .map(KernelSpecification::SshRemote)
-                .collect());
+            return Ok(Vec::new());
         };
 
         let kernelspecs = user_toolchains
@@ -795,35 +515,54 @@ pub fn python_env_kernel_specifications(
                         .map(|output| output.status.success())
                         .unwrap_or(false);
 
-                    let specification = python_environment_kernel_specification(
-                        toolchain.name.to_string(),
-                        PathBuf::from(&python_path),
-                        environment_kind,
-                        has_ipykernel,
-                    );
+                    let mut env = HashMap::new();
+                    if let Some(python_bin_dir) = PathBuf::from(&python_path).parent() {
+                        if let Some(path_var) = std::env::var_os("PATH") {
+                            let mut paths = std::env::split_paths(&path_var).collect::<Vec<_>>();
+                            paths.insert(0, python_bin_dir.to_path_buf());
+                            if let Ok(new_path) = std::env::join_paths(paths) {
+                                env.insert("PATH".to_string(), new_path.to_string_lossy().to_string());
+                            }
+                        }
+
+                        if let Some(venv_root) = python_bin_dir.parent() {
+                            env.insert("VIRTUAL_ENV".to_string(), venv_root.to_string_lossy().to_string());
+                        }
+                    }
 
                     log::info!("Preparing Python kernel for toolchain: {}", toolchain.name);
                     log::info!("Python path: {}", python_path);
-                    if let Some(path) = specification
-                        .kernelspec
-                        .env
-                        .as_ref()
-                        .and_then(|env| env.get("PATH"))
-                    {
-                        log::info!("Kernel PATH: {}", path);
+                    if let Some(path) = env.get("PATH") {
+                         log::info!("Kernel PATH: {}", path);
                     } else {
-                        log::info!("Kernel PATH not set in env");
+                         log::info!("Kernel PATH not set in env");
                     }
-                    if let Some(venv) = specification
-                        .kernelspec
-                        .env
-                        .as_ref()
-                        .and_then(|env| env.get("VIRTUAL_ENV"))
-                    {
-                        log::info!("Kernel VIRTUAL_ENV: {}", venv);
+                    if let Some(venv) = env.get("VIRTUAL_ENV") {
+                         log::info!("Kernel VIRTUAL_ENV: {}", venv);
                     }
 
-                    Some(KernelSpecification::PythonEnv(specification))
+                    let kernelspec = JupyterKernelspec {
+                        argv: vec![
+                            python_path.clone(),
+                            "-m".to_string(),
+                            "ipykernel_launcher".to_string(),
+                            "-f".to_string(),
+                            "{connection_file}".to_string(),
+                        ],
+                        display_name: toolchain.name.to_string(),
+                        language: "python".to_string(),
+                        interrupt_mode: None,
+                        metadata: None,
+                        env: Some(env),
+                    };
+
+                    Some(KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                        name: toolchain.name.to_string(),
+                        path: PathBuf::from(&python_path),
+                        kernelspec,
+                        has_ipykernel,
+                        environment_kind,
+                    }))
                 })
             });
 
@@ -833,36 +572,6 @@ pub fn python_env_kernel_specifications(
             .filter_map(|x| async move { x })
             .collect::<Vec<_>>()
             .await;
-
-        if probed_remote_specifications.is_empty() {
-            // `buffer_unordered` completes in whatever order the interpreter probes
-            // finish. Sort so kernel selection does not depend on that timing.
-            kernel_specs.sort_by_key(|specification| {
-                (
-                    specification.path().to_string(),
-                    specification.name().to_string(),
-                )
-            });
-        } else {
-            // The probed environments come nearest first, which is the order
-            // kernel selection relies on.
-            let probed_paths = probed_remote_specifications
-                .iter()
-                .map(|specification| specification.path.to_string())
-                .collect::<collections::HashSet<_>>();
-            kernel_specs.retain(|specification| match specification {
-                KernelSpecification::SshRemote(remote) => {
-                    !probed_paths.contains(remote.path.as_ref())
-                }
-                _ => true,
-            });
-            let mut combined = probed_remote_specifications
-                .into_iter()
-                .map(KernelSpecification::SshRemote)
-                .collect::<Vec<_>>();
-            combined.extend(kernel_specs);
-            kernel_specs = combined;
-        }
 
         #[cfg(target_os = "windows")]
         if kernel_specs.is_empty() && !is_remote {
@@ -1055,47 +764,5 @@ impl Kernel {
             | Kernel::ErroredLaunch(_)
             | Kernel::Shutdown => false,
         }
-    }
-}
-
-#[cfg(test)]
-mod remote_probe_tests {
-    use super::*;
-
-    #[test]
-    fn probe_output_keeps_only_environments_with_ipykernel_without_duplicates() {
-        let output = "banner from the login shell\n\
-            ZED_PYTHON\t/work/.venv/bin/python\t3.12.1\t1\t.venv\n\
-            ZED_PYTHON\t/usr/bin/python3\t3.6.8\t0\tsystem\n\
-            ZED_PYTHON\t/work/.venv/bin/python\t3.12.1\t1\tvenv\n\
-            ZED_PYTHON\t/opt/conda/bin/python\t3.10.13\t1\tconda\n\
-            ZED_PYTHON\tbroken line\n";
-
-        let specifications = parse_remote_python_probe_output(output);
-
-        let names = specifications
-            .iter()
-            .map(|specification| specification.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            names,
-            ["Remote Python 3.12.1 (.venv)", "Remote Python 3.10.13 (conda)"]
-        );
-        assert_eq!(
-            specifications[0].kernelspec.argv,
-            [
-                "/work/.venv/bin/python",
-                "-m",
-                "ipykernel_launcher",
-                "-f",
-                "{connection_file}"
-            ]
-        );
-    }
-
-    #[test]
-    fn probe_script_quotes_the_notebook_directory() {
-        let script = remote_python_probe_script("/work/my notebooks");
-        assert!(script.contains("directory='/work/my notebooks'"));
     }
 }

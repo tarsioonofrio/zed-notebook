@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -13,6 +12,7 @@ use language::{Language, LanguageName};
 use project::{Fs, Project, ProjectPath, WorktreeId};
 use remote::RemoteConnectionOptions;
 use settings::{Settings, SettingsStore};
+use util::rel_path::RelPath;
 
 use crate::kernels::{
     Kernel, PythonEnvKernelSpecification, list_remote_kernelspecs, local_kernel_specifications,
@@ -31,12 +31,10 @@ pub struct ReplStore {
     kernel_specifications: Vec<KernelSpecification>,
     kernelspecs_initialized: bool,
     selected_kernel_for_worktree: HashMap<WorktreeId, KernelSpecification>,
-    selected_kernel_for_notebook: HashMap<PathBuf, KernelSpecification>,
     kernel_specifications_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
-    additional_kernel_specifications_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
-    fetching_python_kernelspecs: HashSet<ProjectPath>,
+    fetching_python_kernelspecs: HashSet<WorktreeId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,9 +66,7 @@ impl ReplStore {
             kernelspecs_initialized: false,
             _subscriptions: subscriptions,
             kernel_specifications_for_worktree: HashMap::default(),
-            additional_kernel_specifications_for_worktree: HashMap::default(),
             selected_kernel_for_worktree: HashMap::default(),
-            selected_kernel_for_notebook: HashMap::default(),
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
             fetching_python_kernelspecs: HashSet::default(),
@@ -106,12 +102,6 @@ impl ReplStore {
             .get(&worktree_id)
             .into_iter()
             .flat_map(|specs| specs.iter())
-            .chain(
-                self.additional_kernel_specifications_for_worktree
-                    .get(&worktree_id)
-                    .into_iter()
-                    .flat_map(|specs| specs.iter()),
-            )
             .chain(global_specs.into_iter().flatten())
     }
 
@@ -148,26 +138,6 @@ impl ReplStore {
         cx.notify();
     }
 
-    /// Adds an environment discovered outside the worktree traversal (for
-    /// example a `.venv` in a parent directory of a notebook) so the kernel
-    /// picker and notebook adoption can see it.
-    pub fn add_discovered_kernel_specification(
-        &mut self,
-        worktree_id: WorktreeId,
-        specification: KernelSpecification,
-        cx: &mut Context<Self>,
-    ) {
-        let specifications = self
-            .additional_kernel_specifications_for_worktree
-            .entry(worktree_id)
-            .or_default();
-        if specifications.contains(&specification) {
-            return;
-        }
-        specifications.push(specification);
-        cx.notify();
-    }
-
     pub fn mark_ipykernel_installed(
         &mut self,
         cx: &mut Context<Self>,
@@ -187,17 +157,13 @@ impl ReplStore {
 
     pub fn refresh_python_kernelspecs(
         &mut self,
-        project_path: ProjectPath,
+        worktree_id: WorktreeId,
         project: &Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let worktree_id = project_path.worktree_id;
-        // Keyed by path, not worktree: notebooks in different directories of one
-        // worktree can have different nearest environments and must not skip each other.
-        if !self.fetching_python_kernelspecs.insert(project_path.clone()) {
+        if !self.fetching_python_kernelspecs.insert(worktree_id) {
             return Task::ready(Ok(()));
         }
-        let fetching_path = project_path.clone();
 
         let is_remote = project.read(cx).is_remote();
         // WSL does require access to global kernel specs, so we only exclude remote worktrees that aren't WSL.
@@ -208,18 +174,21 @@ impl ReplStore {
             .map_or(false, |opts| {
                 matches!(opts, RemoteConnectionOptions::Wsl(_))
             });
-        let kernel_specifications_task =
-            python_env_kernel_specifications(project, worktree_id, project_path.path.clone(), cx);
-        let active_toolchain =
-            project
-                .read(cx)
-                .active_toolchain(project_path, LanguageName::new_static("Python"), cx);
+        let kernel_specifications_task = python_env_kernel_specifications(project, worktree_id, cx);
+        let active_toolchain = project.read(cx).active_toolchain(
+            ProjectPath {
+                worktree_id,
+                path: RelPath::empty_arc(),
+            },
+            LanguageName::new_static("Python"),
+            cx,
+        );
 
         cx.spawn(async move |this, cx| {
             let kernel_specifications_res = kernel_specifications_task.await;
 
             this.update(cx, |this, _cx| {
-                this.fetching_python_kernelspecs.remove(&fetching_path);
+                this.fetching_python_kernelspecs.remove(&worktree_id);
             })
             .ok();
 
@@ -330,21 +299,6 @@ impl ReplStore {
     ) {
         self.selected_kernel_for_worktree
             .insert(worktree_id, kernelspec);
-    }
-
-    /// Records a kernel the user picked for one notebook, so that notebooks in
-    /// other directories of the same worktree keep using their own environment.
-    pub fn set_notebook_kernelspec(
-        &mut self,
-        notebook_path: PathBuf,
-        kernelspec: KernelSpecification,
-    ) {
-        self.selected_kernel_for_notebook
-            .insert(notebook_path, kernelspec);
-    }
-
-    pub fn notebook_kernelspec(&self, notebook_path: &Path) -> Option<&KernelSpecification> {
-        self.selected_kernel_for_notebook.get(notebook_path)
     }
 
     pub fn active_python_toolchain_path(&self, worktree_id: WorktreeId) -> Option<&SharedString> {
@@ -483,53 +437,5 @@ impl ReplStore {
     ) {
         self.kernel_specifications = specs;
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod notebook_selection_tests {
-    use super::*;
-    use crate::kernels::LocalKernelSpecification;
-    use gpui::TestAppContext;
-    use jupyter_protocol::JupyterKernelspec;
-    use project::FakeFs;
-
-    fn specification(name: &str) -> KernelSpecification {
-        KernelSpecification::Jupyter(LocalKernelSpecification {
-            name: name.to_string(),
-            path: PathBuf::from(name),
-            kernelspec: JupyterKernelspec {
-                argv: vec![name.to_string()],
-                display_name: name.to_string(),
-                language: "python".to_string(),
-                interrupt_mode: None,
-                metadata: None,
-                env: None,
-            },
-        })
-    }
-
-    #[gpui::test]
-    fn kernel_picked_in_one_notebook_does_not_apply_to_others(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let settings_store = SettingsStore::test(cx);
-            cx.set_global(settings_store);
-        });
-        let fs = FakeFs::new(cx.executor());
-        let store = cx.update(|cx| cx.new(|cx| ReplStore::new(fs, cx)));
-
-        let first_notebook = PathBuf::from("/project/a/first.ipynb");
-        let second_notebook = PathBuf::from("/project/b/second.ipynb");
-        store.update(cx, |store, _| {
-            store.set_notebook_kernelspec(first_notebook.clone(), specification("first"));
-        });
-
-        store.read_with(cx, |store, _| {
-            assert_eq!(
-                store.notebook_kernelspec(&first_notebook),
-                Some(&specification("first"))
-            );
-            assert_eq!(store.notebook_kernelspec(&second_notebook), None);
-        });
     }
 }
