@@ -1845,6 +1845,9 @@
     "use_key_equivalents": true,
     "bindings": {
       "cmd-c": "editor::Copy",
+      "cmd-=": "pdf_viewer::ZoomIn",
+      "cmd-+": "pdf_viewer::ZoomIn",
+      "cmd--": "pdf_viewer::ZoomOut",
     },
   },
 ]

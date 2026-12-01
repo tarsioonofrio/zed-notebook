@@ -1754,6 +1754,9 @@
     "context": "PdfViewer",
     "bindings": {
       "ctrl-c": "editor::Copy",
+      "ctrl-=": "pdf_viewer::ZoomIn",
+      "ctrl-+": "pdf_viewer::ZoomIn",
+      "ctrl--": "pdf_viewer::ZoomOut",
     },
   },
 ]

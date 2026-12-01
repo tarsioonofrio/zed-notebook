@@ -32,7 +32,11 @@ actions!(
     pdf_viewer,
     [
         /// Scrolls the PDF to the position of the cursor in the active source file.
-        ForwardSearch
+        ForwardSearch,
+        /// Enlarges the PDF pages.
+        ZoomIn,
+        /// Shrinks the PDF pages.
+        ZoomOut,
     ]
 );
 
@@ -1081,6 +1085,12 @@ impl Render for PdfView {
             .bg(cx.theme().colors().editor_background)
             .on_action(cx.listener(|this, _: &editor::actions::Copy, _, cx| {
                 this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.set_zoom(this.zoom * ZOOM_FACTOR, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.set_zoom(this.zoom / ZOOM_FACTOR, cx);
             }))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().w_full().child(content))
