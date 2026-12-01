@@ -9,8 +9,8 @@ use editor::Editor;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     ImageSource, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Styled, Task,
-    WeakEntity, Window, actions, div, img, point, px, red,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Styled,
+    Subscription, Task, WeakEntity, Window, actions, div, img, point, px, red,
 };
 use image::{Frame, RgbaImage};
 use language::Point as TextPoint;
@@ -220,6 +220,67 @@ pub struct PdfItem {
     abs_path: Option<PathBuf>,
     entry_id: Option<ProjectEntryId>,
     bytes: Arc<Vec<u8>>,
+    _project_subscription: Subscription,
+    _reload_task: Task<()>,
+}
+
+pub enum PdfItemEvent {
+    Reloaded,
+}
+
+impl EventEmitter<PdfItemEvent> for PdfItem {}
+
+impl PdfItem {
+    fn on_project_event(
+        &mut self,
+        project: Entity<Project>,
+        event: &project::Event,
+        cx: &mut Context<Self>,
+    ) {
+        let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event else {
+            return;
+        };
+        if *worktree_id != self.project_path.worktree_id {
+            return;
+        }
+        let changed = changes
+            .iter()
+            .any(|(path, _, _)| path.as_ref() == self.project_path.path.as_ref());
+        if changed {
+            self.reload(project, cx);
+        }
+    }
+
+    fn reload(&mut self, project: Entity<Project>, cx: &mut Context<Self>) {
+        let Some(worktree) = project
+            .read(cx)
+            .worktree_for_id(self.project_path.worktree_id, cx)
+        else {
+            return;
+        };
+        let path = self.project_path.path.clone();
+        self._reload_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let loaded = worktree
+                .update(cx, |worktree, cx| worktree.load_binary_file(&path, cx))
+                .await;
+            let content = match loaded {
+                Ok(loaded) => loaded.content,
+                Err(error) => {
+                    log::warn!("failed to reload PDF: {error:#}");
+                    return;
+                }
+            };
+            // A truncated file is about to be rewritten, so wait for the complete one.
+            if content.is_empty() {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.bytes = Arc::new(content);
+                cx.emit(PdfItemEvent::Reloaded);
+            })
+            .ok();
+        });
+    }
 }
 
 impl project::ProjectItem for PdfItem {
@@ -241,17 +302,28 @@ impl project::ProjectItem for PdfItem {
         }
         let project_path = path.clone();
         let abs_path = project.read(cx).absolute_path(path, cx);
+        let project = project.clone();
         Some(cx.spawn(async move |cx| -> Result<Entity<Self>> {
             let loaded = worktree
                 .update(cx, |worktree, cx| {
                     worktree.load_binary_file(&project_path.path, cx)
                 })
                 .await?;
-            Ok(cx.new(|_| PdfItem {
-                project_path,
-                abs_path,
-                entry_id: loaded.file.entry_id,
-                bytes: Arc::new(loaded.content),
+            Ok(cx.new(|cx| {
+                let project_subscription = cx.subscribe(
+                    &project,
+                    |this: &mut PdfItem, project, event: &project::Event, cx| {
+                        this.on_project_event(project, event, cx)
+                    },
+                );
+                PdfItem {
+                    project_path,
+                    abs_path,
+                    entry_id: loaded.file.entry_id,
+                    bytes: Arc::new(loaded.content),
+                    _project_subscription: project_subscription,
+                    _reload_task: Task::ready(()),
+                }
             }))
         }))
     }
@@ -292,6 +364,7 @@ enum SidebarMode {
 
 pub struct PdfView {
     pdf_item: Entity<PdfItem>,
+    _item_subscription: Subscription,
     focus_handle: FocusHandle,
     pages: PagesState,
     outline: Vec<OutlineEntry>,
@@ -311,8 +384,12 @@ type Anchor = (usize, usize);
 
 impl PdfView {
     fn new(pdf_item: Entity<PdfItem>, cx: &mut Context<Self>) -> Self {
+        let item_subscription = cx.subscribe(&pdf_item, |this, _, event, cx| match event {
+            PdfItemEvent::Reloaded => this.render_pages(cx),
+        });
         let mut view = Self {
             pdf_item,
+            _item_subscription: item_subscription,
             focus_handle: cx.focus_handle(),
             pages: PagesState::Loading,
             outline: Vec::new(),
