@@ -181,7 +181,7 @@ fn render_all_pages(
         .map(|page_index| {
             let page = document
                 .pages()
-                .get(page_index.into())
+                .get(page_index)
                 .context("the PDF has no page at this index")?;
             let height_points = page.height().value;
             let characters = page
@@ -204,8 +204,8 @@ fn render_all_pages(
                 })
                 .unwrap_or_default();
             Ok(RenderedPage {
-                image: render_page(&document, page_index.into(), target_width)?,
-                thumbnail: render_page(&document, page_index.into(), THUMBNAIL_RENDER_WIDTH)?,
+                image: render_page(&document, page_index, target_width)?,
+                thumbnail: render_page(&document, page_index, THUMBNAIL_RENDER_WIDTH)?,
                 width_points: page.width().value,
                 height_points,
                 characters,
@@ -880,7 +880,7 @@ impl Focusable for PdfView {
 }
 
 impl Render for PdfView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.selection;
         let highlight = self.highlight;
         let selection_color = cx.theme().colors().text_accent.opacity(0.3);
@@ -917,7 +917,7 @@ impl Render for PdfView {
                     .size_full()
                     .overflow_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
+                    .on_scroll(cx.listener(|_, _, _, cx| {
                         cx.notify();
                     }))
                     .p_4()

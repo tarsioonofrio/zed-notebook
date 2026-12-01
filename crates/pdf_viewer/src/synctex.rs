@@ -54,6 +54,8 @@ pub fn inverse_search(pdf: &Path, position: PdfPosition) -> Result<SourcePositio
     })
 }
 
+// Blocking is acceptable here: both callers run this on a background executor.
+#[allow(clippy::disallowed_methods)]
 fn run_synctex(arguments: &[&str]) -> Result<String> {
     let output = Command::new("synctex")
         .args(arguments)
