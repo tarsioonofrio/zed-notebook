@@ -15,8 +15,6 @@ cd "$(git rev-parse --show-toplevel)"
 
 remote_host=${REMOTE_CHECK_HOST:-ssh-workstation}
 remote_root=${REMOTE_CHECK_ROOT:-/sim/tarsio.onofrio/etc/zed-build}
-remote_image=${REMOTE_CHECK_IMAGE:-zed-build:1.98.1}
-remote_toolchain=${REMOTE_CHECK_TOOLCHAIN:-1.98.1}
 # A lane keeps its own source tree, target dir and logs so parallel workers do not collide.
 lane=${REMOTE_CHECK_LANE:-}
 work_name=work${lane:+-$lane}
@@ -32,7 +30,7 @@ git ls-files -co --exclude-standard -z \
     | tar --null --ignore-failed-read -T - -czf - 2>/dev/null \
     | remote "mkdir -p $remote_root/$work_name/src && find $remote_root/$work_name/src -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} + && tar -xzf - -C $remote_root/$work_name/src && mkdir -p $remote_root/$work_name/src/.git"
 
-remote "rm -f $remote_root/$run_name.exit && nohup bash -c 'LANE_WORK=$work_name ZED_BUILD_IMAGE=$remote_image $remote_root/enter.sh bash -c \"cd /work/src && CARGO_TARGET_DIR=/work/src/target RUSTUP_TOOLCHAIN=$remote_toolchain $quoted_command\" > $remote_root/$run_name.log 2>&1; echo \$? > $remote_root/$run_name.exit' > /dev/null 2>&1 < /dev/null &"
+remote "rm -f $remote_root/$run_name.exit && nohup bash -c 'LANE_WORK=$work_name $remote_root/enter.sh bash -c \"cd /work/src && CARGO_TARGET_DIR=/work/src/target RUSTUP_TOOLCHAIN=1.98.1 $quoted_command\" > $remote_root/$run_name.log 2>&1; echo \$? > $remote_root/$run_name.exit' > /dev/null 2>&1 < /dev/null &"
 
 offset=0
 while true; do

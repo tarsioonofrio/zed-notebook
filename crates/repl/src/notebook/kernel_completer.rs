@@ -12,13 +12,12 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 use anyhow::Result;
 use futures::channel::{mpsc, oneshot};
 use gpui::{BackgroundExecutor, FutureExt, Task};
-use jupyter_protocol::MediaType;
 use notebook_lsp::{
     KernelCompletion, KernelCompleter, KernelInspection, KernelInspectionKind,
 };
-use runtimelib::{
+use jupyter_protocol::{
     CompleteReply, CompleteRequest, InspectReply, InspectRequest, JupyterMessage,
-    JupyterMessageContent,
+    JupyterMessageContent, MediaType,
 };
 
 /// Upper bound on how long a request may stay pending before its entry is

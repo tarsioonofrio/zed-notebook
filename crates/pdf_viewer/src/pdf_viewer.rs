@@ -803,7 +803,7 @@ impl Focusable for PdfView {
 }
 
 impl Render for PdfView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.selection;
         let highlight = self.highlight;
         let selection_color = cx.theme().colors().text_accent.opacity(0.3);
@@ -840,7 +840,7 @@ impl Render for PdfView {
                     .size_full()
                     .overflow_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .on_scroll(cx.listener(|_, _, _, cx| {
+                    .on_scroll_wheel(cx.listener(|_, _, _, cx| {
                         cx.notify();
                     }))
                     .p_4()
