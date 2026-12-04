@@ -2898,21 +2898,42 @@ impl NotebookEditor {
         .detach();
     }
 
-    fn capture_copy(&mut self, _: &editor::actions::Copy, _: &mut Window, cx: &mut Context<Self>) {
-        self.record_cell_copy(cx);
+    fn capture_copy(
+        &mut self,
+        _: &editor::actions::Copy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_cell_copy(window, cx);
         cx.propagate();
     }
 
-    fn capture_cut(&mut self, _: &editor::actions::Cut, _: &mut Window, cx: &mut Context<Self>) {
-        self.record_cell_copy(cx);
+    fn capture_cut(
+        &mut self,
+        _: &editor::actions::Cut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_cell_copy(window, cx);
         cx.propagate();
     }
 
     /// Records the text the focused cell editor is about to copy, so pasting it
     /// back can be recognised as a notebook cell. Mirrors `Editor::do_copy`
-    /// without leading-indent stripping.
-    fn record_cell_copy(&mut self, cx: &mut Context<Self>) {
-        let Some(cell_id) = self.focused_cell_id.clone() else {
+    /// without leading-indent stripping. The cell is taken from window focus
+    /// because `focused_cell_id` is not always set when a cell is clicked.
+    fn record_cell_copy(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(cell_id) = self
+            .cell_order
+            .iter()
+            .find(|cell_id| {
+                self.cell_map
+                    .get(cell_id)
+                    .and_then(|cell| cell.editor(cx))
+                    .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+            })
+            .cloned()
+        else {
             return;
         };
         let Some(cell) = self.cell_map.get(&cell_id) else {
