@@ -5552,6 +5552,72 @@ mod tests {
         ]
     }"#;
 
+    /// Copying a cell must record it even when `focused_cell_id` was never set,
+    /// otherwise pasting into the agent produces plain text instead of a mention.
+    /// The window is created without `add_window_view`, which would call
+    /// `run_until_parked` and spin on the kernel status animation.
+    #[gpui::test]
+    async fn test_copying_a_cell_records_it_for_agent_paste(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            notebook_cell_context::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "two.ipynb": NOTEBOOK_WITH_TWO_CODE_CELLS }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("two.ipynb").into(),
+        });
+
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should be openable as notebooks")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let cx = cx.add_empty_window();
+        let notebook_editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+        });
+
+        let second_cell_editor = notebook_editor.read_with(cx, |notebook_editor, cx| {
+            let cell_id = notebook_editor.cell_order[1].clone();
+            match notebook_editor.cell_map.get(&cell_id) {
+                Some(Cell::Code(cell)) => cell.read(cx).editor().clone(),
+                _ => panic!("expected code cells"),
+            }
+        });
+        second_cell_editor.update_in(cx, |editor, window, cx| {
+            let focus_handle = editor.focus_handle(cx);
+            window.focus(&focus_handle, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+        });
+        notebook_editor.update_in(cx, |notebook_editor, window, cx| {
+            notebook_editor.record_cell_copy(window, cx);
+        });
+
+        let recorded = cx.update(|_window, app| {
+            notebook_cell_context::registry(app).take_matching_copy("print('two')")
+        });
+        let (reference, _line_range) =
+            recorded.expect("copying a cell should record it so pasting creates a cell mention");
+        assert_eq!(reference.cell_number, 2);
+    }
+
     /// "Add to Agent Thread" resolves the focused editor through the active
     /// item's `act_as::<Editor>`. For notebooks that must be the selected cell's
     /// editor, not the notebook item itself.
