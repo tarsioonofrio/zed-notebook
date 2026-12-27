@@ -55,6 +55,22 @@ const THUMBNAIL_WIDTH: f32 = 140.0;
 const THUMBNAIL_RENDER_WIDTH: i32 = 280;
 const PDF_VIEWER_KEY_CONTEXT: &str = "PdfViewer";
 
+fn should_reload_pdf<P: PartialEq>(
+    pdf_path: &P,
+    changed_paths: impl IntoIterator<Item = P>,
+) -> bool {
+    changed_paths.into_iter().any(|path| path == *pdf_path)
+}
+
+fn zoom_step(zoom: f32, increase: bool) -> f32 {
+    let zoom = if increase {
+        zoom * ZOOM_FACTOR
+    } else {
+        zoom / ZOOM_FACTOR
+    };
+    zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<PdfView>(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -247,9 +263,10 @@ impl PdfItem {
         if *worktree_id != self.project_path.worktree_id {
             return;
         }
-        let changed = changes
-            .iter()
-            .any(|(path, _, _)| path.as_ref() == self.project_path.path.as_ref());
+        let changed = should_reload_pdf(
+            &self.project_path.path,
+            changes.iter().map(|(path, _, _)| path.clone()),
+        );
         if changed {
             self.reload(project, cx);
         }
@@ -840,7 +857,7 @@ impl PdfView {
                 IconButton::new("pdf-zoom-out", IconName::Dash)
                     .icon_size(IconSize::Small)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_zoom(this.zoom / ZOOM_FACTOR, cx);
+                        this.set_zoom(zoom_step(this.zoom, false), cx);
                     })),
             )
             .child(
@@ -854,7 +871,7 @@ impl PdfView {
                 IconButton::new("pdf-zoom-in", IconName::Plus)
                     .icon_size(IconSize::Small)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_zoom(this.zoom * ZOOM_FACTOR, cx);
+                        this.set_zoom(zoom_step(this.zoom, true), cx);
                     })),
             )
             .child(
@@ -1087,10 +1104,10 @@ impl Render for PdfView {
                 this.copy_selection(cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                this.set_zoom(this.zoom * ZOOM_FACTOR, cx);
+                this.set_zoom(zoom_step(this.zoom, true), cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                this.set_zoom(this.zoom / ZOOM_FACTOR, cx);
+                this.set_zoom(zoom_step(this.zoom, false), cx);
             }))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().w_full().child(content))
@@ -1190,7 +1207,7 @@ fn forward_search(
         let view = cx
             .update(|_, cx| item.act_as::<PdfView>(cx))?
             .context("the opened file is not a PDF view")?;
-        view.update(cx, |view, cx| view.reveal(position, cx));
+        view.update(cx, |view, cx| view.reveal(position, cx))?;
         Ok(())
     })
     .detach_and_log_err(cx);
@@ -1199,6 +1216,37 @@ fn forward_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloads_only_when_the_pdf_path_changes() {
+        let pdf_path = PathBuf::from("docs/manual.pdf");
+
+        assert!(should_reload_pdf(
+            &pdf_path,
+            [PathBuf::from("docs/manual.pdf")]
+        ));
+        assert!(!should_reload_pdf(
+            &pdf_path,
+            [PathBuf::from("docs/other.pdf")]
+        ));
+        assert!(!should_reload_pdf(&pdf_path, std::iter::empty::<PathBuf>()));
+    }
+
+    #[test]
+    fn zoom_steps_stay_within_limits() {
+        assert_eq!(zoom_step(MIN_ZOOM, false), MIN_ZOOM);
+        assert_eq!(zoom_step(MAX_ZOOM, true), MAX_ZOOM);
+
+        let mut zoom = 1.0;
+        for _ in 0..100 {
+            zoom = zoom_step(zoom, true);
+        }
+        assert_eq!(zoom, MAX_ZOOM);
+        for _ in 0..100 {
+            zoom = zoom_step(zoom, false);
+        }
+        assert_eq!(zoom, MIN_ZOOM);
+    }
 
     /// Needs `PDFIUM_LIBRARY_DIRECTORY` and `PDF_VIEWER_TEST_PDF` to point at a
     /// pdfium library directory and any PDF file; run with `--ignored`.

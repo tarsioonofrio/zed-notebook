@@ -297,6 +297,7 @@ fn preprocess_math_source(source: &str) -> String {
     let mut bytes = source.as_bytes().to_vec();
     let length = bytes.len();
     let mut in_math = false;
+    let mut in_fence = false;
     let mut line_start = 0;
 
     loop {
@@ -307,7 +308,12 @@ fn preprocess_math_source(source: &str) -> String {
         let leading_whitespace = line.len() - line.trim_start_matches([' ', '\t']).len();
         let trimmed = line.trim_matches([' ', '\t']);
 
-        if trimmed == "$" {
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            // Delimiters inside a code fence are code, not math, and must not toggle math state.
+            in_fence = !in_fence;
+        } else if in_fence {
+            // Lines inside a code fence are code, so no math delimiter applies.
+        } else if trimmed == "$" {
             // Make the lone `$` adjacent to another `$` so pulldown-cmark treats
             // it as a delimiter. Replacing the character before the `$` keeps the
             // delimiter on its own line and preserves every byte offset.
@@ -319,6 +325,12 @@ fn preprocess_math_source(source: &str) -> String {
             }
             in_math = !in_math;
         } else if trimmed == "$$" {
+            in_math = !in_math;
+        } else if trimmed == "\\[" || trimmed == "\\]" {
+            // Markdown would otherwise consume the backslash as an escape and leave
+            // a bare bracket, so the TeX display delimiter is rewritten in place.
+            let delimiter = line_start + leading_whitespace;
+            bytes[delimiter..delimiter + 2].copy_from_slice(b"$$");
             in_math = !in_math;
         } else if in_math
             && !trimmed.is_empty()
@@ -2230,6 +2242,33 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_bracket_display_delimiters_form_display_math() {
+        let source = "Por exemplo, na atenção convencional,\n\\[\ns_{ij}=\\frac{q_i^\\top k_j}{\\sqrt{d_k}}\n\\]\n\\[\np_{ij}=\n\\frac{\\exp(s_{ij})}{\\displaystyle\\sum_{k=1}^{i}\\exp(s_{ik})}\n\\]\n";
+        assert_eq!(
+            display_math_contents(source),
+            vec![
+                "s_{ij}=\\frac{q_i^\\top k_j}{\\sqrt{d_k}}".to_string(),
+                "p_{ij}=\n\\frac{\\exp(s_{ij})}{\\displaystyle\\sum_{k=1}^{i}\\exp(s_{ik})}"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bracket_delimiters_inside_code_fence_are_ignored() {
+        let source = "```latex\n\\[\n```\n\nResultados\n-------\n";
+        let parsed = parse_markdown_with_math(source, false, false, false, true);
+
+        assert!(
+            parsed
+                .events
+                .iter()
+                .any(|(_, event)| matches!(event, Start(Heading { .. }))),
+            "an unbalanced `\\[` inside a code fence must not hide the following setext heading"
+        );
     }
 
     #[test]
