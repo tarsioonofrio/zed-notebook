@@ -1207,7 +1207,7 @@ fn forward_search(
         let view = cx
             .update(|_, cx| item.act_as::<PdfView>(cx))?
             .context("the opened file is not a PDF view")?;
-        view.update(cx, |view, cx| view.reveal(position, cx))?;
+        view.update(cx, |view, cx| view.reveal(position, cx));
         Ok(())
     })
     .detach_and_log_err(cx);
