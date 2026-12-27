@@ -1431,6 +1431,7 @@
       "ctrl-shift-v": "markdown::CloseAndReturnToEditor",
       "find": "buffer_search::Deploy",
       "ctrl-f": "buffer_search::Deploy",
+      "ctrl->": "agent::AddSelectionToThread",
     },
   },
   {
@@ -1757,6 +1758,7 @@
       "ctrl-=": "pdf_viewer::ZoomIn",
       "ctrl-+": "pdf_viewer::ZoomIn",
       "ctrl--": "pdf_viewer::ZoomOut",
+      "ctrl->": "agent::AddSelectionToThread",
     },
   },
 ]

@@ -13,7 +13,8 @@ use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX
 use futures::FutureExt as _;
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
 use gpui::{
-    App, BackgroundExecutor, Entity, Focusable, Hsla, SharedString, Task, WeakEntity, Window,
+    AnyWeakView, App, BackgroundExecutor, Entity, Focusable, Hsla, SharedString, Task, WeakEntity,
+    Window,
 };
 use language::{Buffer, CodeLabel, CodeLabelBuilder, HighlightId};
 use lsp::CompletionContext;
@@ -36,7 +37,7 @@ use util::ResultExt as _;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::truncate_and_remove_front;
-use workspace::Workspace;
+use workspace::{Workspace, source_selection};
 
 use crate::AgentPanel;
 use crate::mention_set::MentionSet;
@@ -52,6 +53,10 @@ pub(crate) enum AgentContextSource {
     Editor(WeakEntity<Editor>),
     TerminalView(WeakEntity<TerminalView>),
     TerminalPanel,
+    /// A view that renders a source file, such as a Markdown preview or a PDF
+    /// built from LaTeX. Its selection is resolved asynchronously through
+    /// [`workspace::source_selection`], so `read_selection` returns `None` for it.
+    SourceView(AnyWeakView),
 }
 
 impl AgentContextSource {
@@ -77,6 +82,7 @@ impl AgentContextSource {
                 let selections = panel.read(cx).terminal_selections(cx);
                 (!selections.is_empty()).then_some(AgentContextSelection::Terminal(selections))
             }
+            Self::SourceView(_) => None,
         }
     }
 
@@ -92,10 +98,19 @@ impl AgentContextSource {
                 if editor.focus_handle(cx).is_focused(window) {
                     return Some(Self::Editor(editor.downgrade()));
                 }
-            } else if let Some(terminal_view) = active_item.act_as::<TerminalView>(cx)
-                && terminal_view.focus_handle(cx).is_focused(window)
-            {
-                return Some(Self::TerminalView(terminal_view.downgrade()));
+            } else if let Some(terminal_view) = active_item.act_as::<TerminalView>(cx) {
+                if terminal_view.focus_handle(cx).is_focused(window) {
+                    return Some(Self::TerminalView(terminal_view.downgrade()));
+                }
+            } else {
+                let view = active_item.to_any_view();
+                if source_selection::is_registered(&view, cx)
+                    && active_item
+                        .item_focus_handle(cx)
+                        .contains_focused(window, cx)
+                {
+                    return Some(Self::SourceView(view.downgrade()));
+                }
             }
         }
 
@@ -114,6 +129,11 @@ impl AgentContextSource {
                 return Some(Self::Editor(editor.downgrade()));
             } else if let Some(terminal_view) = active_item.act_as::<TerminalView>(cx) {
                 return Some(Self::TerminalView(terminal_view.downgrade()));
+            } else {
+                let view = active_item.to_any_view();
+                if source_selection::is_registered(&view, cx) {
+                    return Some(Self::SourceView(view.downgrade()));
+                }
             }
         }
         if terminal_panel_dock_is_open(workspace, cx) {
@@ -127,6 +147,7 @@ impl AgentContextSource {
             Self::Editor(handle) => handle.upgrade().is_some(),
             Self::TerminalView(handle) => handle.upgrade().is_some(),
             Self::TerminalPanel => terminal_panel_dock_is_open(workspace, cx),
+            Self::SourceView(handle) => handle.upgrade().is_some(),
         }
     }
 }

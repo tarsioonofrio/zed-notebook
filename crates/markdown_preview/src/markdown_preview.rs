@@ -38,6 +38,10 @@ actions!(
 
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<MarkdownPreviewView>(cx);
+    workspace::source_selection::register::<MarkdownPreviewView>(cx, |view, _, cx| {
+        let ranges = view.read(cx).source_selection(cx)?;
+        Some(gpui::Task::ready(Ok(ranges)))
+    });
 
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {

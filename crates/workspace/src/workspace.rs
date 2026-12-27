@@ -18,6 +18,7 @@ mod persistence;
 pub mod searchable;
 pub mod security_modal;
 pub mod shared_screen;
+pub mod source_selection;
 pub use shared_screen::SharedScreen;
 pub mod focus_follows_mouse;
 mod status_bar;

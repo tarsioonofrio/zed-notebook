@@ -1,5 +1,6 @@
 mod synctex;
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -24,9 +25,10 @@ use ui::{
 use workspace::{
     OpenOptions, Pane, Workspace,
     item::{Item, ItemEvent, ProjectItem as WorkspaceProjectItem, TabContentParams},
+    source_selection::SourceRanges,
 };
 
-use crate::synctex::PdfPosition;
+use crate::synctex::{PdfPosition, SourcePosition};
 
 actions!(
     pdf_viewer,
@@ -62,6 +64,18 @@ fn should_reload_pdf<P: PartialEq>(
     changed_paths.into_iter().any(|path| path == *pdf_path)
 }
 
+/// The 0-based source rows covered by a selection whose ends SyncTeX mapped to
+/// `start` and `end`. When the ends land in different files (for example an
+/// `\input` chapter), only the start file is referenced.
+fn source_rows(start: &SourcePosition, end: &SourcePosition) -> RangeInclusive<u32> {
+    let start_row = start.line.saturating_sub(1);
+    if end.path != start.path {
+        return start_row..=start_row;
+    }
+    let end_row = end.line.saturating_sub(1);
+    start_row.min(end_row)..=start_row.max(end_row)
+}
+
 fn zoom_step(zoom: f32, increase: bool) -> f32 {
     let zoom = if increase {
         zoom * ZOOM_FACTOR
@@ -73,6 +87,9 @@ fn zoom_step(zoom: f32, increase: bool) -> f32 {
 
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<PdfView>(cx);
+    workspace::source_selection::register::<PdfView>(cx, |view, window, cx| {
+        view.update(cx, |view, cx| view.source_selection(window, cx))
+    });
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(forward_search);
     })
@@ -821,6 +838,68 @@ impl PdfView {
         .detach_and_log_err(cx);
     }
 
+    /// PDF positions at the centers of the first and last selected characters.
+    fn selection_positions(&self) -> Option<(PdfPosition, PdfPosition)> {
+        let (first, second) = self.selection?;
+        let PagesState::Rendered(pages) = &self.pages else {
+            return None;
+        };
+        let (start, end) = if first <= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let position = |(page_index, character_index): Anchor| {
+            let character = pages.get(page_index)?.characters.get(character_index)?;
+            Some(PdfPosition {
+                page: page_index as u32 + 1,
+                x: (character.left + character.right) / 2.0,
+                y: (character.top + character.bottom) / 2.0,
+                width: 0.0,
+            })
+        };
+        Some((position(start)?, position(end)?))
+    }
+
+    /// Maps the selection to the lines of the LaTeX source it was built from,
+    /// using SyncTeX on the first and last selected characters.
+    pub fn source_selection(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<SourceRanges>>> {
+        let (start, end) = self.selection_positions()?;
+        let pdf_path = self.pdf_item.read(cx).abs_path.clone()?;
+        let project = Workspace::for_window(window, cx)?
+            .read(cx)
+            .project()
+            .clone();
+        Some(cx.spawn(async move |_, cx| {
+            let (start_source, end_source) = cx
+                .background_spawn(async move {
+                    anyhow::Ok((
+                        synctex::inverse_search(&pdf_path, start)?,
+                        synctex::inverse_search(&pdf_path, end)?,
+                    ))
+                })
+                .await?;
+            let rows = source_rows(&start_source, &end_source);
+            let buffer = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer(&start_source.path, cx)
+                })
+                .await?;
+            let anchors = buffer.read_with(cx, |buffer, _| {
+                let last_row = buffer.max_point().row;
+                let start_row = (*rows.start()).min(last_row);
+                let end_row = (*rows.end()).min(last_row);
+                let end_point = TextPoint::new(end_row, buffer.line_len(end_row));
+                buffer.anchor_before(TextPoint::new(start_row, 0))..buffer.anchor_after(end_point)
+            });
+            Ok(vec![(buffer, anchors)])
+        }))
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page_count = match &self.pages {
             PagesState::Rendered(pages) => pages.len(),
@@ -1230,6 +1309,31 @@ mod tests {
             [PathBuf::from("docs/other.pdf")]
         ));
         assert!(!should_reload_pdf(&pdf_path, std::iter::empty::<PathBuf>()));
+    }
+
+    #[test]
+    fn source_rows_cover_the_selection_in_the_start_file() {
+        let position = |path: &str, line| SourcePosition {
+            path: PathBuf::from(path),
+            line,
+        };
+
+        assert_eq!(
+            source_rows(&position("main.tex", 10), &position("main.tex", 14)),
+            9..=13
+        );
+        assert_eq!(
+            source_rows(&position("main.tex", 14), &position("main.tex", 10)),
+            9..=13
+        );
+        assert_eq!(
+            source_rows(&position("main.tex", 10), &position("chapter.tex", 3)),
+            9..=9
+        );
+        assert_eq!(
+            source_rows(&position("main.tex", 0), &position("main.tex", 0)),
+            0..=0
+        );
     }
 
     #[test]

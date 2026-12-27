@@ -20,7 +20,7 @@ use gpui::{
     Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
     WeakEntity, Window, point, px,
 };
-use language::{Buffer, LanguageRegistry};
+use language::{Bias, Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
     MarkdownOptions, MarkdownStyle,
@@ -48,6 +48,7 @@ use workspace::path_link::{PathMatching, resolve_open_target};
 use workspace::searchable::{
     Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
 };
+use workspace::source_selection::SourceRanges;
 use workspace::{
     ItemId, ItemNavHistory, Pane, SaveIntent, Workspace, WorkspaceId, delete_unloaded_items,
 };
@@ -134,6 +135,25 @@ enum PreviewLinkTarget {
 }
 
 impl MarkdownPreviewView {
+    /// Maps the preview's selection to the range of the markdown file it was
+    /// rendered from. The preview renders the buffer text unchanged, so selection
+    /// offsets index the buffer directly; they are clipped in case the buffer was
+    /// edited after the last render.
+    pub fn source_selection(&self, cx: &App) -> Option<SourceRanges> {
+        let range = self.markdown.read(cx).selected_source_range()?;
+        let editor = &self.active_editor.as_ref()?.editor;
+        let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+        let snapshot = buffer.read(cx);
+        let length = snapshot.len();
+        let start = snapshot.clip_offset(range.start.min(length), Bias::Left);
+        let end = snapshot.clip_offset(range.end.min(length), Bias::Right);
+        if start >= end {
+            return None;
+        }
+        let anchors = snapshot.anchor_before(start)..snapshot.anchor_after(end);
+        Some(vec![(buffer, anchors)])
+    }
+
     pub fn register(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         cx.default_global::<SuppressedAutoPreviews>();
         let workspace_entity = cx.entity();

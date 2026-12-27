@@ -1520,6 +1520,7 @@
       "cmd-down": "markdown::ScrollToBottom",
       "cmd-shift-v": "markdown::CloseAndReturnToEditor",
       "cmd-f": "buffer_search::Deploy",
+      "cmd->": "agent::AddSelectionToThread",
     },
   },
   {
@@ -1848,6 +1849,7 @@
       "cmd-=": "pdf_viewer::ZoomIn",
       "cmd-+": "pdf_viewer::ZoomIn",
       "cmd--": "pdf_viewer::ZoomOut",
+      "cmd->": "agent::AddSelectionToThread",
     },
   },
 ]
