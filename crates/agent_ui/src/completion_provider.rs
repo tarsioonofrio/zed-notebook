@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -56,7 +57,7 @@ pub(crate) enum AgentContextSource {
     /// A view that renders a source file, such as a Markdown preview or a PDF
     /// built from LaTeX. Its selection is resolved asynchronously through
     /// [`workspace::source_selection`], so `read_selection` returns `None` for it.
-    SourceView(AnyWeakView),
+    SourceView(Rc<AnyWeakView>),
 }
 
 impl AgentContextSource {
@@ -109,7 +110,7 @@ impl AgentContextSource {
                         .item_focus_handle(cx)
                         .contains_focused(window, cx)
                 {
-                    return Some(Self::SourceView(view.downgrade()));
+                    return Some(Self::SourceView(Rc::new(view.downgrade())));
                 }
             }
         }
@@ -132,7 +133,7 @@ impl AgentContextSource {
             } else {
                 let view = active_item.to_any_view();
                 if source_selection::is_registered(&view, cx) {
-                    return Some(Self::SourceView(view.downgrade()));
+                    return Some(Self::SourceView(Rc::new(view.downgrade())));
                 }
             }
         }
