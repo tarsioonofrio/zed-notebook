@@ -630,8 +630,8 @@ impl MentionSet {
                     }
                 }
                 None => MentionUri::Selection {
-                    abs_path: abs_path.clone(),
-                    line_range: line_range.clone(),
+                    abs_path,
+                    line_range,
                     column: None,
                 },
             };
