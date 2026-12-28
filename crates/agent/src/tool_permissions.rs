@@ -621,6 +621,7 @@ mod tests {
             cancel_generation_on_terminal_stop: true,
             use_modifier_to_send: true,
             message_editor_min_lines: 1,
+            message_editor_max_lines: 8,
             tool_permissions,
             sandbox_permissions: Default::default(),
             show_turn_stats: false,
