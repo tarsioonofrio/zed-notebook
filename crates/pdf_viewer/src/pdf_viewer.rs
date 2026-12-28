@@ -962,7 +962,7 @@ impl PdfView {
         Some((page_index, character_index))
     }
 
-    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+    fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((first, second)) = self.selection else {
             return;
         };
@@ -1001,7 +1001,35 @@ impl PdfView {
             }
             has_text = true;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+
+        // Pasting into the agent panel should reference the LaTeX source, so the
+        // clipboard is upgraded once SyncTeX has mapped the selection back.
+        let Some(source_task) = self.source_selection(window, cx) else {
+            return;
+        };
+        cx.spawn(async move |_, cx| -> Result<()> {
+            let ranges = source_task.await?;
+            cx.update(|cx| {
+                let still_copied = cx
+                    .read_from_clipboard()
+                    .and_then(|clipboard| clipboard.text())
+                    .is_some_and(|clipboard_text| clipboard_text == text);
+                let Some((buffer, range)) = ranges.first() else {
+                    return;
+                };
+                if !still_copied {
+                    return;
+                }
+                if let Some(item) = editor::ClipboardSelection::clipboard_item_for_source_range(
+                    text, buffer, range, cx,
+                ) {
+                    cx.write_to_clipboard(item);
+                }
+            });
+            Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn inverse_search(
@@ -1414,8 +1442,8 @@ impl Render for PdfView {
             .flex()
             .flex_col()
             .bg(cx.theme().colors().editor_background)
-            .on_action(cx.listener(|this, _: &editor::actions::Copy, _, cx| {
-                this.copy_selection(cx);
+            .on_action(cx.listener(|this, _: &editor::actions::Copy, window, cx| {
+                this.copy_selection(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.set_zoom(zoom_step(this.zoom, true), cx);

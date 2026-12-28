@@ -16,6 +16,38 @@ pub struct ClipboardSelection {
 }
 
 impl ClipboardSelection {
+    /// Clipboard contents for `text` that a rendered view (a Markdown preview or a PDF)
+    /// produced from `range` of `buffer`. Pasting them into the agent panel then
+    /// creates a reference to the source file instead of inserting plain text.
+    pub fn clipboard_item_for_source_range(
+        text: String,
+        buffer: &gpui::Entity<language::Buffer>,
+        range: &std::ops::Range<language::Anchor>,
+        cx: &gpui::App,
+    ) -> Option<gpui::ClipboardItem> {
+        let buffer = buffer.read(cx);
+        let file_path = buffer.file()?.as_local()?.abs_path(cx);
+        let start_row = buffer.summary_for_anchor::<Point>(&range.start).row;
+        let end = buffer.summary_for_anchor::<Point>(&range.end);
+        // A range that ends at the start of a line does not include that line.
+        let end_row = if end.column == 0 && end.row > start_row {
+            end.row - 1
+        } else {
+            end.row
+        };
+        let selection = ClipboardSelection {
+            len: text.len(),
+            is_entire_line: false,
+            first_line_indent: 0,
+            file_path: Some(file_path),
+            line_range: Some(start_row..=end_row),
+        };
+        Some(gpui::ClipboardItem::new_string_with_json_metadata(
+            text,
+            vec![selection],
+        ))
+    }
+
     pub fn for_buffer(
         len: usize,
         is_entire_line: bool,

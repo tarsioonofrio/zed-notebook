@@ -154,6 +154,29 @@ impl MarkdownPreviewView {
         Some(vec![(buffer, anchors)])
     }
 
+    /// Runs after the Markdown element has copied the selection as plain text and
+    /// adds the source location to the clipboard, so pasting into the agent panel
+    /// references the `.md` file instead of inserting the rendered text.
+    fn attach_source_to_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(ranges) = self.source_selection(cx) else {
+            return;
+        };
+        let Some((buffer, range)) = ranges.first() else {
+            return;
+        };
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|clipboard| clipboard.text())
+        else {
+            return;
+        };
+        if let Some(item) =
+            editor::ClipboardSelection::clipboard_item_for_source_range(text, buffer, range, cx)
+        {
+            cx.write_to_clipboard(item);
+        }
+    }
+
     pub fn register(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
         cx.default_global::<SuppressedAutoPreviews>();
         let workspace_entity = cx.entity();
@@ -1947,6 +1970,9 @@ impl Render for MarkdownPreviewView {
                 if !hovered && view.hovered_url.take().is_some() {
                     cx.notify();
                 }
+            }))
+            .on_action(cx.listener(|this, _: &markdown::Copy, _, cx| {
+                this.attach_source_to_copy(cx);
             }))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_up))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_down))
