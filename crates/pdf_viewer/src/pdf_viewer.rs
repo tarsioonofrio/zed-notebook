@@ -1,6 +1,6 @@
 mod synctex;
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -55,6 +55,11 @@ const SCROLLBAR_TRACK_WIDTH: f32 = 16.0;
 const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 32.0;
 const THUMBNAIL_WIDTH: f32 = 140.0;
 const THUMBNAIL_RENDER_WIDTH: i32 = 280;
+const THUMBNAIL_SPACING: f32 = 8.0;
+// The page number label and the gap below each thumbnail.
+const THUMBNAIL_LABEL_HEIGHT: f32 = 24.0;
+// Used until the scroll area has been laid out and reports its real size.
+const FALLBACK_VIEWPORT_HEIGHT: f32 = 1000.0;
 const PDF_VIEWER_KEY_CONTEXT: &str = "PdfViewer";
 
 fn should_reload_pdf<P: PartialEq>(
@@ -74,6 +79,32 @@ fn source_rows(start: &SourcePosition, end: &SourcePosition) -> RangeInclusive<u
     }
     let end_row = end.line.saturating_sub(1);
     start_row.min(end_row)..=start_row.max(end_row)
+}
+
+/// The pages that intersect the viewport extended by one viewport height above and
+/// below, so a page is rendered shortly before it scrolls into view.
+fn visible_page_range(
+    page_heights: &[f32],
+    spacing: f32,
+    scroll_top: f32,
+    viewport_height: f32,
+) -> Range<usize> {
+    let window_top = scroll_top - viewport_height;
+    let window_bottom = scroll_top + 2.0 * viewport_height;
+    let mut page_top = spacing;
+    let mut first = None;
+    let mut end = 0;
+    for (index, height) in page_heights.iter().enumerate() {
+        let page_bottom = page_top + height;
+        if page_bottom >= window_top && page_top <= window_bottom {
+            first.get_or_insert(index);
+            end = index + 1;
+        } else if page_top > window_bottom {
+            break;
+        }
+        page_top = page_bottom + spacing;
+    }
+    first.map_or(0..0, |first| first..end)
 }
 
 fn zoom_step(zoom: f32, increase: bool) -> f32 {
@@ -171,8 +202,6 @@ struct CharacterBox {
 }
 
 struct RenderedPage {
-    image: Arc<RenderImage>,
-    thumbnail: Arc<RenderImage>,
     /// The page size in PDF points, used to map between PDF and screen coordinates.
     width_points: f32,
     height_points: f32,
@@ -204,10 +233,9 @@ fn read_outline(document: &PdfDocument) -> Vec<OutlineEntry> {
         .collect()
 }
 
-fn render_all_pages(
-    bytes: &[u8],
-    target_width: i32,
-) -> Result<(Vec<RenderedPage>, Vec<OutlineEntry>)> {
+/// Reads the size, text and outline of every page without rasterizing anything;
+/// the page images are rendered on demand because they dominate memory use.
+fn read_layout(bytes: &[u8]) -> Result<(Vec<RenderedPage>, Vec<OutlineEntry>)> {
     let pdfium = shared_pdfium()?;
     let document = pdfium
         .load_pdf_from_byte_slice(bytes, None)
@@ -241,8 +269,6 @@ fn render_all_pages(
                 })
                 .unwrap_or_default();
             Ok(RenderedPage {
-                image: render_page(&document, page_index, target_width)?,
-                thumbnail: render_page(&document, page_index, THUMBNAIL_RENDER_WIDTH)?,
                 width_points: page.width().value,
                 height_points,
                 characters,
@@ -250,6 +276,64 @@ fn render_all_pages(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((pages, outline))
+}
+
+fn render_page_images(
+    bytes: &[u8],
+    page_indices: &[usize],
+    target_width: i32,
+) -> Result<Vec<(usize, Arc<RenderImage>)>> {
+    let document = shared_pdfium()?
+        .load_pdf_from_byte_slice(bytes, None)
+        .context("failed to open the PDF document")?;
+    page_indices
+        .iter()
+        .map(|&page_index| {
+            let index = i32::try_from(page_index).context("the PDF page index is too large")?;
+            Ok((page_index, render_page(&document, index, target_width)?))
+        })
+        .collect()
+}
+
+/// Page images that exist only while their page is near the viewport.
+struct LazyImages {
+    images: Vec<Option<Arc<RenderImage>>>,
+    /// The pages the running task is rendering, so scrolling within them starts no new task.
+    rendering: Option<Range<usize>>,
+    /// Set when rendering failed, so the same failing request is not repeated on every frame.
+    failed: bool,
+    task: Task<()>,
+}
+
+impl LazyImages {
+    fn new() -> Self {
+        Self {
+            images: Vec::new(),
+            rendering: None,
+            failed: false,
+            task: Task::ready(()),
+        }
+    }
+
+    /// Forgets every image and returns them so their textures can be released.
+    fn clear(&mut self, page_count: usize) -> Vec<Arc<RenderImage>> {
+        let dropped = self.images.drain(..).flatten().collect();
+        self.images.resize(page_count, None);
+        self.rendering = None;
+        self.failed = false;
+        self.task = Task::ready(());
+        dropped
+    }
+
+    fn get(&self, page_index: usize) -> Option<Arc<RenderImage>> {
+        self.images.get(page_index)?.clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImageKind {
+    Page,
+    Thumbnail,
 }
 
 pub struct PdfItem {
@@ -329,12 +413,14 @@ impl project::ProjectItem for PdfItem {
     ) -> Option<Task<Result<Entity<Self>>>> {
         let worktree = project.read(cx).worktree_for_id(path.worktree_id, cx)?;
         // A file opened on its own gets a worktree rooted at the file, so its relative
-        // path is empty and the extension has to come from the worktree.
+        // path is empty and the extension has to come from the worktree. Files inside
+        // a directory that happens to end in ".pdf" must not be mistaken for PDFs.
         let worktree_abs_path = worktree.read(cx).abs_path();
-        let extension = path
-            .path
-            .extension()
-            .or_else(|| worktree_abs_path.extension()?.to_str());
+        let extension = if path.path.is_empty() {
+            worktree_abs_path.extension()?.to_str()
+        } else {
+            path.path.extension()
+        };
         if !extension.is_some_and(|extension| extension.eq_ignore_ascii_case("pdf")) {
             return None;
         }
@@ -414,6 +500,11 @@ pub struct PdfView {
     selection: Option<(Anchor, Anchor)>,
     drag_anchor: Option<Anchor>,
     scrollbar_dragging: bool,
+    page_images: LazyImages,
+    thumbnail_images: LazyImages,
+    thumbnail_scroll_handle: ScrollHandle,
+    /// Images whose textures must be released from the window on the next frame.
+    stale_images: Vec<Arc<RenderImage>>,
     _render_task: Task<()>,
     _highlight_task: Task<()>,
 }
@@ -439,6 +530,10 @@ impl PdfView {
             selection: None,
             drag_anchor: None,
             scrollbar_dragging: false,
+            page_images: LazyImages::new(),
+            thumbnail_images: LazyImages::new(),
+            thumbnail_scroll_handle: ScrollHandle::new(),
+            stale_images: Vec::new(),
             _render_task: Task::ready(()),
             _highlight_task: Task::ready(()),
         };
@@ -448,15 +543,18 @@ impl PdfView {
 
     fn render_pages(&mut self, cx: &mut Context<Self>) {
         let bytes = self.pdf_item.read(cx).bytes.clone();
-        let target_width = (BASE_PAGE_WIDTH * self.zoom).round() as i32;
         self._render_task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let rendered = cx
-                .background_spawn(async move { render_all_pages(&bytes, target_width) })
+                .background_spawn(async move { read_layout(&bytes) })
                 .await;
             this.update(cx, |this, cx| {
                 this.pages = match rendered {
                     Ok((pages, outline)) => {
                         this.outline = outline;
+                        let page_count = pages.len();
+                        this.stale_images.extend(this.page_images.clear(page_count));
+                        this.stale_images
+                            .extend(this.thumbnail_images.clear(page_count));
                         PagesState::Rendered(pages)
                     }
                     Err(error) => PagesState::Failed(format!("{error:#}").into()),
@@ -474,8 +572,126 @@ impl PdfView {
             return;
         }
         self.zoom = zoom;
-        self.render_pages(cx);
+        // The page layout does not depend on the zoom, only the rasterized images do.
+        let page_count = self.page_images.images.len();
+        self.stale_images.extend(self.page_images.clear(page_count));
         cx.notify();
+    }
+
+    /// Renders the images of the pages near the viewport and releases the others.
+    fn update_lazy_images(&mut self, cx: &mut Context<Self>) {
+        let PagesState::Rendered(pages) = &self.pages else {
+            return;
+        };
+        let display_width = self.display_width();
+        let page_heights: Vec<f32> = pages
+            .iter()
+            .map(|page| display_width * page.height_points / page.width_points)
+            .collect();
+        let thumbnail_heights: Vec<f32> = if self.sidebar_mode == SidebarMode::Thumbnails {
+            pages
+                .iter()
+                .map(|page| {
+                    THUMBNAIL_WIDTH * page.height_points / page.width_points
+                        + THUMBNAIL_LABEL_HEIGHT
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let viewport_height = Self::viewport_height(&self.scroll_handle);
+        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
+        let wanted = visible_page_range(&page_heights, PAGE_SPACING, scroll_top, viewport_height);
+        let target_width = (BASE_PAGE_WIDTH * self.zoom).round() as i32;
+        self.request_images(ImageKind::Page, wanted, target_width, cx);
+
+        if self.sidebar_mode == SidebarMode::Thumbnails {
+            let viewport_height = Self::viewport_height(&self.thumbnail_scroll_handle);
+            let scroll_top = (-f32::from(self.thumbnail_scroll_handle.offset().y)).max(0.0);
+            let wanted = visible_page_range(
+                &thumbnail_heights,
+                THUMBNAIL_SPACING,
+                scroll_top,
+                viewport_height,
+            );
+            self.request_images(ImageKind::Thumbnail, wanted, THUMBNAIL_RENDER_WIDTH, cx);
+        } else if self.thumbnail_images.images.iter().any(Option::is_some) {
+            let page_count = self.thumbnail_images.images.len();
+            self.stale_images
+                .extend(self.thumbnail_images.clear(page_count));
+        }
+    }
+
+    fn viewport_height(scroll_handle: &ScrollHandle) -> f32 {
+        let height = f32::from(scroll_handle.bounds().size.height);
+        if height > 0.0 {
+            height
+        } else {
+            FALLBACK_VIEWPORT_HEIGHT
+        }
+    }
+
+    fn request_images(
+        &mut self,
+        kind: ImageKind,
+        wanted: Range<usize>,
+        target_width: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let bytes = self.pdf_item.read(cx).bytes.clone();
+        let lazy = match kind {
+            ImageKind::Page => &mut self.page_images,
+            ImageKind::Thumbnail => &mut self.thumbnail_images,
+        };
+        let mut evicted = Vec::new();
+        for (index, image) in lazy.images.iter_mut().enumerate() {
+            if !wanted.contains(&index) {
+                evicted.extend(image.take());
+            }
+        }
+        let missing: Vec<usize> = wanted
+            .clone()
+            .filter(|&index| lazy.images.get(index).is_some_and(Option::is_none))
+            .collect();
+        let already_covered = lazy.rendering.as_ref().is_some_and(|rendering| {
+            rendering.start <= wanted.start && wanted.end <= rendering.end
+        });
+        if !missing.is_empty() && !already_covered && !lazy.failed {
+            lazy.rendering = Some(wanted);
+            lazy.task = cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let rendered = cx
+                    .background_spawn(
+                        async move { render_page_images(&bytes, &missing, target_width) },
+                    )
+                    .await;
+                this.update(cx, |this, cx| {
+                    let lazy = match kind {
+                        ImageKind::Page => &mut this.page_images,
+                        ImageKind::Thumbnail => &mut this.thumbnail_images,
+                    };
+                    lazy.rendering = None;
+                    match rendered {
+                        Ok(rendered) => {
+                            for (index, image) in rendered {
+                                if let Some(slot) = lazy.images.get_mut(index) {
+                                    *slot = Some(image);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            lazy.failed = true;
+                            log::warn!("failed to render PDF pages: {error:#}");
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            });
+        }
+        if !evicted.is_empty() {
+            self.stale_images.extend(evicted);
+        }
     }
 
     fn display_width(&self) -> f32 {
@@ -646,6 +862,10 @@ impl PdfView {
                     .id("pdf-thumbnails")
                     .size_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.thumbnail_scroll_handle)
+                    .on_scroll(cx.listener(|_, _, _, cx| {
+                        cx.notify();
+                    }))
                     .p_2()
                     .gap_2()
                     .items_center()
@@ -665,11 +885,19 @@ impl PdfView {
                                 this.scroll_to_page(index, cx);
                             }))
                             .child(
-                                div().border_1().border_color(border_color).child(
-                                    img(ImageSource::Render(page.thumbnail.clone()))
-                                        .w(px(THUMBNAIL_WIDTH))
-                                        .h(px(height)),
-                                ),
+                                div()
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .w(px(THUMBNAIL_WIDTH))
+                                    .h(px(height))
+                                    .bg(gpui::white())
+                                    .when_some(self.thumbnail_images.get(index), |this, image| {
+                                        this.child(
+                                            img(ImageSource::Render(image))
+                                                .w(px(THUMBNAIL_WIDTH))
+                                                .h(px(height)),
+                                        )
+                                    }),
                             )
                             .child(Label::new((index + 1).to_string()).color(Color::Muted))
                     }))
@@ -980,7 +1208,11 @@ impl Focusable for PdfView {
 }
 
 impl Render for PdfView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.stale_images.drain(..) {
+            cx.drop_image(image, Some(&mut *window));
+        }
+        self.update_lazy_images(cx);
         let selection = self.selection;
         let highlight = self.highlight;
         let selection_color = cx.theme().colors().text_accent.opacity(0.3);
@@ -1116,7 +1348,10 @@ impl Render for PdfView {
                             .w(px(display_width))
                             .h(px(height))
                             .flex_shrink_0()
-                            .child(img(ImageSource::Render(page.image.clone())).size_full())
+                            .bg(gpui::white())
+                            .when_some(self.page_images.get(page_index), |this, image| {
+                                this.child(img(ImageSource::Render(image)).size_full())
+                            })
                             .children(overlays)
                             .into_any_element()
                     }));
@@ -1334,6 +1569,16 @@ mod tests {
             source_rows(&position("main.tex", 0), &position("main.tex", 0)),
             0..=0
         );
+    }
+
+    #[test]
+    fn visible_page_range_includes_pages_around_the_viewport() {
+        let heights = [100.0; 10];
+
+        assert_eq!(visible_page_range(&heights, 10.0, 0.0, 100.0), 0..2);
+        assert_eq!(visible_page_range(&heights, 10.0, 500.0, 100.0), 3..7);
+        assert_eq!(visible_page_range(&heights, 10.0, 100_000.0, 100.0), 0..0);
+        assert_eq!(visible_page_range(&[], 10.0, 0.0, 100.0), 0..0);
     }
 
     #[test]
