@@ -5,19 +5,18 @@
 //! leads out. A packet to any address arrives back in the namespace, where
 //! the supervisor picks it up:
 //!
-//! - TCP: `connect` is trapped. For an allowed destination the helper
+//! - TCP: `connect` is supervised. For an allowed destination the helper
 //!   listens at exactly the address the command asked for, and the
 //!   supervisor connects the command's socket to that listener and relays
 //!   to a host connection. Blocking sockets wait for the host first;
 //!   non-blocking sockets connect locally first to avoid stalling the
 //!   command's event loop, and are reset if the host connection fails.
 //! - UDP: the supervisor owns a wildcard socket in the namespace for each
-//!   port a rule might allow, and relays each flow (source, destination)
-//!   through a host socket of its own once the policy allows it. Ports are
-//!   set up when the execution starts, when the policy changes, and when a
-//!   UDP socket is connected; datagrams sent with `sendto` to any other
-//!   port go nowhere.
-//! - DNS: wildcard sockets on port 53 answer every query ([`crate::dns`]).
+//!   port in use, and relays each flow (source, destination) through a
+//!   host socket of its own once the policy allows it. Explicit send
+//!   destinations and connects trigger listener setup on demand.
+//! - DNS: wildcard sockets on port 53 relay allowed destinations and
+//!   otherwise answer queries locally ([`crate::dns`]).
 //!   Names map to fake addresses, so a connection says which name it's for.
 //!
 //! Sockets in the namespace can only be created from inside it, so the
@@ -30,7 +29,7 @@ use std::net::{
     ToSocketAddrs as _, UdpSocket,
 };
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -42,7 +41,7 @@ use nix::sys::socket::{
 use serde::{Deserialize, Serialize};
 
 use crate::dns;
-use crate::policy::{AddressClass, NetHost, Protocol, RequestedAccess};
+use crate::policy::{AddressClass, NetHost, Protocol, RequestedAccess, WireAccess};
 use crate::process::ProcessTree;
 use crate::protocol::{FactoryRequest, FactoryResponse, receive_message, send_message};
 use crate::supervisor::{Execution, SandboxState, Shared};
@@ -241,14 +240,27 @@ pub(crate) fn create_socket(kind: SocketKind, address: SocketAddr) -> io::Result
     Ok(socket)
 }
 
-/// Route every address to loopback. Called by the helper in its new network
-/// namespace. (Ping would now get replies from every address, so the seccomp
-/// filter refuses ping sockets.)
+/// The address [`configure_namespace`] gives loopback besides `127.0.0.1`,
+/// from TEST-NET-1 (RFC 5737), which no network routes and which is outside
+/// the DNS's fake addresses.
+const OUTWARD_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+/// Route every address to loopback, and give loopback an address that isn't
+/// a loopback one. Called by the helper in its new network namespace. (Ping
+/// would now get replies from every address, so the seccomp filter refuses
+/// ping sockets.)
+///
+/// Programs such as Nix decide they're offline when no interface has an
+/// address outside loopback, and then never connect, so they would never
+/// reach a rule that asks. The extra address changes nothing else: every
+/// address already routes back into the namespace.
 pub(crate) fn configure_namespace() -> anyhow::Result<()> {
     add_local_route(libc::AF_INET).context("routing IPv4 addresses to loopback")?;
     if ipv6_available() {
         add_local_route(libc::AF_INET6).context("routing IPv6 addresses to loopback")?;
     }
+    add_loopback_address(OUTWARD_ADDRESS)
+        .with_context(|| format!("giving loopback the address {OUTWARD_ADDRESS}"))?;
     Ok(())
 }
 
@@ -275,25 +287,55 @@ fn ipv6_available() -> bool {
     std::path::Path::new("/proc/net/if_inet6").exists()
 }
 
-/// `ip route add local <family's whole space> dev lo table local`.
-fn add_local_route(family: i32) -> io::Result<()> {
-    let socket = sys::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE)?;
+/// The size of a netlink message header, `struct nlmsghdr`.
+const NETLINK_HEADER: usize = 16;
+
+fn loopback_index() -> io::Result<u32> {
     // SAFETY: valid NUL-terminated name.
     let loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
     if loopback == 0 {
         return Err(io::Error::last_os_error());
     }
-    const HEADER: usize = 16;
-    const ROUTE: usize = 12;
-    const ATTRIBUTE: usize = 8;
-    let mut message = Vec::with_capacity(HEADER + ROUTE + ATTRIBUTE);
+    Ok(loopback)
+}
+
+/// Starts a netlink request of `message_type` whose body is `body_len`
+/// bytes long.
+fn netlink_request(message_type: u16, body_len: usize) -> Vec<u8> {
+    let mut message = Vec::with_capacity(NETLINK_HEADER + body_len);
     // struct nlmsghdr
-    message.extend(((HEADER + ROUTE + ATTRIBUTE) as u32).to_ne_bytes());
-    message.extend(libc::RTM_NEWROUTE.to_ne_bytes());
+    message.extend(((NETLINK_HEADER + body_len) as u32).to_ne_bytes());
+    message.extend(message_type.to_ne_bytes());
     let flags = libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE | libc::NLM_F_EXCL;
     message.extend((flags as u16).to_ne_bytes());
     message.extend(1u32.to_ne_bytes());
     message.extend(0u32.to_ne_bytes());
+    message
+}
+
+/// `ip address add <address>/32 dev lo`.
+fn add_loopback_address(address: Ipv4Addr) -> io::Result<()> {
+    const ADDRESS_MESSAGE: usize = 8;
+    const ATTRIBUTE: usize = 8;
+    let mut message = netlink_request(libc::RTM_NEWADDR, ADDRESS_MESSAGE + 2 * ATTRIBUTE);
+    // struct ifaddrmsg: one host address, scoped like a real interface's.
+    message.extend([libc::AF_INET as u8, 32, 0, libc::RT_SCOPE_UNIVERSE]);
+    message.extend(loopback_index()?.to_ne_bytes());
+    for attribute in [libc::IFA_LOCAL, libc::IFA_ADDRESS] {
+        // struct rtattr
+        message.extend((ATTRIBUTE as u16).to_ne_bytes());
+        message.extend(attribute.to_ne_bytes());
+        message.extend(address.octets());
+    }
+    send_netlink_request(&message)
+}
+
+/// `ip route add local <family's whole space> dev lo table local`.
+fn add_local_route(family: i32) -> io::Result<()> {
+    const ROUTE: usize = 12;
+    const ATTRIBUTE: usize = 8;
+    let loopback = loopback_index()?;
+    let mut message = netlink_request(libc::RTM_NEWROUTE, ROUTE + ATTRIBUTE);
     // struct rtmsg: no destination prefix bits, i.e. every address.
     message.extend([
         family as u8,
@@ -310,7 +352,13 @@ fn add_local_route(family: i32) -> io::Result<()> {
     message.extend((ATTRIBUTE as u16).to_ne_bytes());
     message.extend(libc::RTA_OIF.to_ne_bytes());
     message.extend(loopback.to_ne_bytes());
+    send_netlink_request(&message)
+}
 
+/// Sends one request to the kernel's routing netlink and waits for its
+/// acknowledgement.
+fn send_netlink_request(message: &[u8]) -> io::Result<()> {
+    let socket = sys::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE)?;
     // SAFETY: sending a buffer we own; netlink addresses the kernel by
     // default.
     let sent = unsafe {
@@ -343,7 +391,7 @@ fn add_local_route(family: i32) -> io::Result<()> {
         .and_then(|bytes| bytes.try_into().ok())
         .map(u16::from_ne_bytes);
     let error = reply
-        .get(HEADER..HEADER + 4)
+        .get(NETLINK_HEADER..NETLINK_HEADER + 4)
         .and_then(|bytes| bytes.try_into().ok())
         .map(i32::from_ne_bytes);
     match (message_type, error) {
@@ -358,6 +406,16 @@ fn add_local_route(family: i32) -> io::Result<()> {
 /// Serve the supervisor's [`FactoryRequest`]s until it hangs up (the
 /// helper's side).
 pub(crate) fn serve_factory(socket: OwnedFd) {
+    // Fetching a descriptor may only ever serve this helper's descendants:
+    // they are the execution. The kernel's own gate (`pidfd_getfd` needs
+    // ptrace access, which the helper has as every command's parent) would
+    // allow any same-uid process on `yama.ptrace_scope=0` systems, so the
+    // helper checks the pid against its own tree instead of trusting the
+    // supervisor's choice.
+    let tree = ProcessTree {
+        // SAFETY: getpid can't fail.
+        helper: unsafe { libc::getpid() },
+    };
     loop {
         let request = match receive_message::<FactoryRequest>(socket.as_fd()) {
             Ok(Some((request, _))) => request,
@@ -377,15 +435,22 @@ pub(crate) fn serve_factory(socket: OwnedFd) {
                     None,
                 ),
             },
-            FactoryRequest::FetchFd { pid, fd } => match sys::pidfd_getfd(pid, fd) {
-                Ok(fetched) => (FactoryResponse::Fetched, Some(fetched)),
-                Err(error) => (
-                    FactoryResponse::Failed {
-                        errno: error.raw_os_error().unwrap_or(libc::EIO),
-                    },
-                    None,
-                ),
-            },
+            FactoryRequest::FetchFd { pid, fd } => {
+                let fetched = if tree.contains(pid) {
+                    sys::pidfd_getfd(pid, fd)
+                } else {
+                    Err(errno(libc::EPERM))
+                };
+                match fetched {
+                    Ok(fetched) => (FactoryResponse::Fetched, Some(fetched)),
+                    Err(error) => (
+                        FactoryResponse::Failed {
+                            errno: error.raw_os_error().unwrap_or(libc::EIO),
+                        },
+                        None,
+                    ),
+                }
+            }
         };
         let sent = match fd {
             Some(fd) => send_message(socket.as_fd(), &response, &[fd.as_raw_fd()]),
@@ -609,7 +674,7 @@ impl Network {
                     return Ok(stream);
                 }
                 // Something else raced to the listener (e.g. a TCP Fast Open
-                // `sendto`, which isn't trapped). Turn it away.
+                // `sendto`, which is unsupervised). Turn it away.
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
@@ -635,27 +700,34 @@ pub(crate) fn start(shared: &Arc<Shared>, execution: &Arc<Execution>, dns_socket
             .is_ok_and(|kind| kind == libc::SOCK_STREAM);
         let socket = execution.network.watch(socket);
         let execution = execution.clone();
+        let shared = shared.clone();
         spawn_thread("zed-sandbox-dns", move || {
             if tcp {
-                dns::serve_tcp(&execution, &socket);
+                dns::serve_tcp(&shared, &execution, &socket);
             } else {
-                dns::serve_udp(&execution, &socket);
+                serve_udp_port(&shared, &execution, &socket, DNS_PORT);
             }
         });
     }
     ensure_udp_ports(shared, execution);
 }
 
-/// Relay every UDP port the policy names explicitly.
+/// Pre-bind small explicit port sets, including for sockets connected
+/// before a policy update. Large sets use on-demand setup instead.
 pub(crate) fn ensure_udp_ports(shared: &Arc<Shared>, execution: &Arc<Execution>) {
-    for port in execution.sandbox.policy().udp_ports() {
+    let ports = execution.sandbox.policy().udp_ports();
+    if ports.len() > 16 {
+        return;
+    }
+    for port in ports {
         ensure_udp_port(shared, execution, port);
     }
 }
 
 fn ensure_udp_port(shared: &Arc<Shared>, execution: &Arc<Execution>, port: u16) {
     let network = &execution.network;
-    if port == DNS_PORT || !lock(&network.udp_ports).insert(port) {
+    let mut ports = lock(&network.udp_ports);
+    if port == 0 || port == DNS_PORT || !ports.insert(port) {
         return;
     }
     let mut addresses = vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))];
@@ -683,10 +755,53 @@ fn ensure_udp_port(shared: &Arc<Shared>, execution: &Arc<Execution>, port: u16) 
 /// fake address no name was given.
 fn destination_host(sandbox: &SandboxState, address: IpAddr) -> Option<NetHost> {
     match address {
-        IpAddr::V4(address) if dns::is_fake(address) => {
+        address if dns::is_fake(address) => {
             lock(&sandbox.names).name_for(address).map(NetHost::Domain)
         }
         address => Some(NetHost::Ip(address)),
+    }
+}
+
+/// Use the real server when the policy grants the destination directly.
+/// Otherwise preserve synthetic resolution for domain-based policies.
+fn direct_dns(
+    execution: &Execution,
+    destination: SocketAddr,
+    protocol: Protocol,
+) -> Option<NetHost> {
+    let target = canonical(destination);
+    let host = destination_host(&execution.sandbox, target.ip())?;
+    let access = execution.sandbox.policy().access(&RequestedAccess::Net {
+        host: host.clone(),
+        port: target.port(),
+        protocol,
+    });
+    (access == WireAccess::Allow).then_some(host)
+}
+
+pub(crate) fn serve_dns_stream(shared: &Shared, execution: &Execution, stream: TcpStream) {
+    // Use the accepted socket's destination, not the mutable sockaddr
+    // from the continued connect. The wildcard listener owns port 53.
+    let Ok(destination) = stream.local_addr() else {
+        return;
+    };
+    let Some(host) = direct_dns(execution, destination, Protocol::Tcp) else {
+        dns::serve_tcp_connection(&execution.sandbox, stream);
+        return;
+    };
+    let caller = Caller {
+        tid: execution.tree.helper,
+        still_valid: &|| !execution.network.is_closed(),
+    };
+    match connect_host(
+        shared,
+        &execution.sandbox,
+        &host,
+        destination.port(),
+        &caller,
+    ) {
+        Ok(upstream) => relay(stream, upstream),
+        Err(_) => reset(&stream),
     }
 }
 
@@ -703,7 +818,7 @@ pub(crate) enum TcpOutcome {
     Relayed,
 }
 
-/// A trapped `connect` of the TCP socket `socket` to `destination`.
+/// A supervised `connect` of the TCP socket `socket` to `destination`.
 pub(crate) fn connect_tcp(
     shared: &Arc<Shared>,
     execution: &Arc<Execution>,
@@ -832,9 +947,8 @@ fn reset(stream: &TcpStream) {
     }
 }
 
-/// A trapped `connect` of a UDP socket: the kernel does it, but datagrams
-/// to that port need a relay socket first.
-pub(crate) fn connect_udp(
+/// The kernel delivers the datagram, but its listener must be ready first.
+pub(crate) fn prepare_udp(
     shared: &Arc<Shared>,
     execution: &Arc<Execution>,
     destination: SocketAddr,
@@ -856,7 +970,8 @@ fn upstream_addresses(host: &NetHost, port: u16) -> io::Result<Vec<SocketAddr>> 
 }
 
 /// A name that resolves to a loopback or local-network address (e.g. by DNS
-/// rebinding) only reaches it if the address is allowed too.
+/// rebinding) only reaches it if the address is allowed too, or, for a
+/// local-network address, the rule allowing the name says it may.
 fn may_reach(
     shared: &Shared,
     sandbox: &SandboxState,
@@ -866,6 +981,14 @@ fn may_reach(
     caller: &Caller<'_>,
 ) -> bool {
     if matches!(host, NetHost::Ip(_)) || AddressClass::of(address.ip()) == AddressClass::Public {
+        return true;
+    }
+    if let NetHost::Domain(name) = host
+        && AddressClass::of(address.ip()) == AddressClass::LocalNetwork
+        && sandbox
+            .policy()
+            .name_reaches_local_network(name, address.port(), protocol)
+    {
         return true;
     }
     let request = RequestedAccess::Net {
@@ -1057,10 +1180,7 @@ pub(crate) struct Datagram {
 
 /// Receive into `buffer` from a [`SocketKind::Udp`] socket. `None` for a
 /// datagram without addresses (as after shutting the socket down).
-pub(crate) fn receive_datagram(
-    socket: BorrowedFd<'_>,
-    buffer: &mut [u8],
-) -> io::Result<Option<Datagram>> {
+fn receive_datagram(socket: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<Option<Datagram>> {
     let mut control = nix::cmsg_space!(libc::in6_pktinfo);
     let mut iov = [IoSliceMut::new(buffer)];
     let message = recvmsg::<SockaddrStorage>(
@@ -1169,6 +1289,7 @@ fn serve_udp_port(
 ) {
     let network = &execution.network;
     let mut buffer = vec![0; MAX_DATAGRAM_SIZE];
+    let dns_queries = Arc::new(AtomicUsize::new(0));
     while !network.is_closed() {
         let datagram = match receive_datagram(socket.as_fd(), &mut buffer) {
             Ok(Some(datagram)) => datagram,
@@ -1189,6 +1310,14 @@ fn serve_udp_port(
         };
         let destination = SocketAddr::new(datagram.destination, port);
         let payload = &buffer[..datagram.length];
+        // A policy update doesn't revoke an established UDP flow.
+        if port == DNS_PORT
+            && !lock(&network.flows).contains_key(&(datagram.source, destination))
+            && direct_dns(execution, destination, Protocol::Udp).is_none()
+        {
+            dns::answer_udp(execution, socket, datagram, payload, &dns_queries);
+            continue;
+        }
         relay_datagram(
             shared,
             execution,

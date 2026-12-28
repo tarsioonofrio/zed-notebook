@@ -53,8 +53,9 @@ use crate::components::{KernelPickerDelegate, KernelSelector};
 use crate::jupyter_settings::JupyterSettings;
 use crate::kernels::{
     Kernel, KernelSession, KernelSpecification, KernelStatus, LocalKernelSpecification,
-    NativeRunningKernel, PythonEnvKernelSpecification, RemoteRunningKernel, SshRunningKernel,
-    VENV_DIR_NAMES, WslRunningKernel, probe_python_environment_interpreter,
+    NativeKernelSpecification, NativeRunningKernel, PythonEnvKernelSpecification,
+    RemoteRunningKernel, SshRunningKernel, VENV_DIR_NAMES, WslRunningKernel,
+    probe_python_environment_interpreter,
 };
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
@@ -1014,7 +1015,7 @@ impl NotebookEditor {
 
         let kernel_task = match spec {
             KernelSpecification::Jupyter(local_spec) => NativeRunningKernel::new(
-                local_spec,
+                NativeKernelSpecification::Jupyter(local_spec),
                 entity_id,
                 working_directory,
                 fs,
@@ -1023,7 +1024,7 @@ impl NotebookEditor {
                 cx,
             ),
             KernelSpecification::PythonEnv(env_spec) => NativeRunningKernel::new(
-                env_spec.as_local_spec(),
+                NativeKernelSpecification::PythonEnv(env_spec),
                 entity_id,
                 working_directory,
                 fs,
@@ -5794,6 +5795,7 @@ mod tests {
     fn python_interpreter_for_spec_extracts_absolute_paths_only() {
         let venv_interpreter = path!("/project/.venv/bin/python");
         let python_environment = KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+            venv_path: None,
             name: "Venv".to_string(),
             path: PathBuf::from(venv_interpreter),
             kernelspec: JupyterKernelspec {
@@ -5835,6 +5837,7 @@ mod tests {
         let interpreter = PathBuf::from(interpreter);
         let executable = interpreter.to_string_lossy().into_owned();
         KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+            venv_path: None,
             name: format!("Python ({environment_kind})"),
             path: interpreter,
             kernelspec: JupyterKernelspec {
