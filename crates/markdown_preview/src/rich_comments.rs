@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor::display_map::{
-    BlockContext, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId,
+    BlockContext, BlockId, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId,
 };
 use editor::{Addon, Editor, EditorEvent};
 use gpui::{
@@ -232,6 +232,14 @@ impl RichComments {
         let mut rendered = Vec::new();
 
         editor.update(cx, |editor, cx| {
+            // Unfolding from the gutter removes a block without telling us, so forget those
+            // to have their comments rendered again.
+            let display_snapshot = editor.display_snapshot(cx);
+            previous.retain(|existing| {
+                display_snapshot
+                    .block_for_id(BlockId::Custom(existing.block_id))
+                    .is_some()
+            });
             let wanted = Self::wanted_groups(editor, cx);
 
             let mut to_insert = Vec::new();
@@ -598,6 +606,8 @@ pub fn toggle_editor(editor: &Entity<Editor>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+    use language::Buffer;
 
     fn verilog_syntax() -> CommentSyntax {
         CommentSyntax {
@@ -668,6 +678,64 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].markdown, "\nDocumented\n");
         assert_eq!((groups[0].start_row, groups[0].end_row), (0, 2));
+    }
+
+    #[gpui::test]
+    async fn comment_renders_again_after_its_block_is_unfolded(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let buffer = cx.new(|cx| {
+            Buffer::local("// # Title\nfn main() {}\n", cx).with_language(language::rust_lang(), cx)
+        });
+        let window = cx.add_window(|window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let editor = window.root(cx).unwrap();
+        let move_cursor = |column, cx: &mut TestAppContext| {
+            window
+                .update(cx, |editor, window, cx| {
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges([Point::new(1, column)..Point::new(1, column)])
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let is_rendered = |cx: &mut TestAppContext| {
+            let block_ids = editor.read_with(cx, |editor, cx| {
+                editor.addon::<RichCommentsAddon>().map(|addon| {
+                    let rendered = &addon.controller.read(cx).rendered;
+                    rendered
+                        .iter()
+                        .map(|group| group.block_id)
+                        .collect::<Vec<_>>()
+                })
+            });
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                block_ids
+                    .into_iter()
+                    .flatten()
+                    .any(|id| snapshot.block_for_id(BlockId::Custom(id)).is_some())
+            })
+        };
+
+        move_cursor(0, cx);
+        cx.update(|cx| enable(&editor, cx));
+        cx.run_until_parked();
+        assert!(is_rendered(cx));
+
+        window
+            .update(cx, |editor, window, cx| {
+                editor.unfold_all(&Default::default(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!is_rendered(cx));
+
+        move_cursor(3, cx);
+        assert!(is_rendered(cx));
     }
 
     #[test]
