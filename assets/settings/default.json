@@ -122,6 +122,8 @@
   },
   // Markdown preview settings
   "markdown_preview": {
+    // Background color of rich comments, such as "#2b3a4a". `null` uses the theme's surface color.
+    "rich_comment_background": null,
     // The default font size for the markdown preview. Falls back to the UI font size if unset.
     "font_size": null,
     // The font family for the markdown preview. Falls back to the UI font family if unset.

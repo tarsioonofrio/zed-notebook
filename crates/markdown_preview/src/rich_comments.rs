@@ -8,13 +8,14 @@ use editor::display_map::{
 };
 use editor::{Addon, Editor, EditorEvent};
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, IntoElement as _,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, Hsla, IntoElement as _,
     ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 use language::Point;
 use language::language_settings::SoftWrap;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
 use project::{Project, ProjectPath};
+use settings::Settings as _;
 use theme::ActiveTheme as _;
 use util::ResultExt as _;
 use util::markdown::split_local_url_fragment;
@@ -22,6 +23,7 @@ use util::paths::PathStyle;
 use workspace::Workspace;
 
 use crate::ToggleRichComments;
+use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::markdown_preview_view::{open_preview_url, resolve_preview_image};
 
 /// Files longer than this are left alone, since the comments are re-scanned on every edit.
@@ -494,6 +496,12 @@ fn render_group(
                     )
                 }
             });
+        let background = MarkdownPreviewSettings::get_global(block_context.app)
+            .rich_comment_background
+            .map_or_else(
+                || block_context.app.theme().colors().surface_background,
+                Hsla::from,
+            );
         div()
             .pl(block_context.anchor_x)
             .max_w(block_context.max_width)
@@ -503,7 +511,7 @@ fn render_group(
                     .ml(px(-8.))
                     .px_2()
                     .rounded_md()
-                    .bg(block_context.app.theme().colors().surface_background)
+                    .bg(background)
                     .child(element),
             )
             .into_any_element()

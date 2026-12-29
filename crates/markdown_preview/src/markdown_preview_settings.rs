@@ -1,5 +1,6 @@
-use gpui::Pixels;
+use gpui::{Pixels, Rgba};
 use settings::{IntoGpui, RegisterSetting, Settings};
+use util::ResultExt as _;
 
 /// The settings for the markdown preview.
 #[derive(Clone, Copy, Debug, Default, RegisterSetting)]
@@ -9,6 +10,8 @@ pub struct MarkdownPreviewSettings {
     /// The maximum width of the rendered markdown content, or `None` to render
     /// content edge to edge.
     pub max_width: Option<Pixels>,
+    /// The background of rich comments, or `None` to use the theme's.
+    pub rich_comment_background: Option<Rgba>,
 }
 
 impl Settings for MarkdownPreviewSettings {
@@ -22,6 +25,10 @@ impl Settings for MarkdownPreviewSettings {
         Self {
             open_markdown_files_in_preview: content.open_markdown_files_in_preview.unwrap_or(false),
             max_width,
+            rich_comment_background: content
+                .rich_comment_background
+                .as_ref()
+                .and_then(|color| Rgba::try_from(color).log_err()),
         }
     }
 }

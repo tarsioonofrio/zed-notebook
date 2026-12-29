@@ -1544,6 +1544,11 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: false
     pub open_markdown_files_in_preview: Option<bool>,
+    /// Background color of the comments rendered in an editor by rich comments,
+    /// as a hex color such as `#2b3a4a` or `#2b3a4a80`.
+    ///
+    /// Default: null (the theme's surface background)
+    pub rich_comment_background: Option<ThemeColor>,
     /// Whether to limit the width of the rendered markdown content. When
     /// enabled, content is constrained to `max_width` and centered
     /// horizontally within the preview pane, for optimal readability.
