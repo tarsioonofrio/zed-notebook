@@ -9,16 +9,17 @@ use editor::display_map::{
 use editor::{Addon, Editor, EditorEvent};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, Styled as _, Subscription, Task,
-    WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, Global, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
-use language::Point;
 use language::language_settings::SoftWrap;
+use language::{Buffer, BufferEvent, DiskState, LanguageRegistry, Point};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
 use project::{Project, ProjectPath};
 use settings::Settings as _;
 use theme::ActiveTheme as _;
+use ui::{Button, Clickable as _};
 use util::ResultExt as _;
 use util::markdown::split_local_url_fragment;
 use util::paths::PathStyle;
@@ -27,7 +28,9 @@ use workspace::Workspace;
 use crate::ToggleRichComments;
 use crate::html_blocks::{HtmlBlock, Segment, split_html_blocks};
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
-use crate::markdown_preview_view::{open_preview_url, resolve_preview_image};
+use crate::markdown_preview_view::{
+    open_preview_url, resolve_preview_image, resolve_project_path_for_preview_image,
+};
 
 /// Files longer than this are left alone, since the comments are re-scanned on every edit.
 const MAX_RICH_COMMENT_LINES: usize = 20_000;
@@ -202,6 +205,8 @@ struct RichComments {
     /// Kept apart from the blocks that show them, so that a page keeps running while its
     /// comment is being edited elsewhere or has the cursor. The number tells equal ones apart.
     html_blocks: HashMap<(String, usize), Entity<HtmlBlock>>,
+    /// Included files, kept for the same reason and keyed by where the comment says they are.
+    documents: HashMap<(String, usize), Entity<IncludedDocument>>,
     _subscription: Subscription,
 }
 
@@ -217,6 +222,7 @@ impl RichComments {
             editor: editor.downgrade(),
             rendered: Vec::new(),
             html_blocks: HashMap::new(),
+            documents: HashMap::new(),
             _subscription: subscription,
         };
         this.refresh(cx);
@@ -230,6 +236,7 @@ impl RichComments {
             .map(|rendered| rendered.block_id)
             .collect();
         self.html_blocks.clear();
+        self.documents.clear();
         self.editor
             .update(cx, |editor, cx| editor.remove_blocks(ids, None, cx))
             .log_err();
@@ -242,6 +249,7 @@ impl RichComments {
         let mut previous = std::mem::take(&mut self.rendered);
         let mut rendered = Vec::new();
         let mut html_blocks = std::mem::take(&mut self.html_blocks);
+        let mut documents = std::mem::take(&mut self.documents);
 
         editor.update(cx, |editor, cx| {
             // Unfolding from the gutter removes a block without telling us, so forget those
@@ -254,14 +262,20 @@ impl RichComments {
             });
             let (groups, selected_rows) = Self::comment_groups(editor, cx);
 
-            // How many times each `html` block appears before each group.
-            let mut occurrences = HashMap::<String, usize>::new();
+            // How many times each `html` block and included file appear before each group.
+            let mut occurrences = Occurrences::default();
             let mut wanted = Vec::new();
             for group in groups {
                 let previous_occurrences = occurrences.clone();
                 for segment in split_html_blocks(&group.markdown) {
-                    if let Segment::Html(source) = segment {
-                        *occurrences.entry(source).or_default() += 1;
+                    match segment {
+                        Segment::Html(source) => {
+                            occurrences.take_html(&source);
+                        }
+                        Segment::Include { destination, .. } => {
+                            occurrences.take_document(&destination);
+                        }
+                        Segment::Markdown(_) => {}
                     }
                 }
                 let is_selected = selected_rows
@@ -271,9 +285,8 @@ impl RichComments {
                     wanted.push((group, previous_occurrences));
                 }
             }
-            html_blocks.retain(|(source, number), _| {
-                occurrences.get(source).is_some_and(|count| number < count)
-            });
+            html_blocks.retain(|key, _| Occurrences::contains(&occurrences.html, key));
+            documents.retain(|key, _| Occurrences::contains(&occurrences.documents, key));
 
             let mut to_insert = Vec::new();
             for (group, occurrences) in wanted {
@@ -305,45 +318,39 @@ impl RichComments {
                 .iter()
                 .map(|(group, occurrences)| {
                     let mut occurrences = occurrences.clone();
-                    let new_markdown = |text: String, cx: &mut Context<Editor>| {
-                        cx.new(|cx| {
-                            Markdown::new_with_options(
-                                text.into(),
-                                language_registry.clone(),
-                                None,
-                                MarkdownOptions {
-                                    parse_html: true,
-                                    render_math: true,
-                                    render_mermaid_diagrams: true,
-                                    ..Default::default()
-                                },
-                                cx,
-                            )
-                        })
-                    };
+                    let reveal_point = Point::new(group.start_row, 0);
                     let segments = split_html_blocks(&group.markdown)
                         .into_iter()
                         .map(|segment| match segment {
-                            Segment::Markdown(text) => {
-                                RenderedSegment::Markdown(new_markdown(text, cx))
-                            }
+                            Segment::Markdown(text) => RenderedSegment::Markdown(new_markdown(
+                                text,
+                                language_registry.clone(),
+                                cx,
+                            )),
                             Segment::Html(source) => {
-                                let number = occurrences.entry(source.clone()).or_default();
-                                let key = (source.clone(), *number);
-                                *number += 1;
+                                let key = occurrences.take_html(&source);
                                 let block = html_blocks.entry(key).or_insert_with(|| {
-                                    let code =
-                                        new_markdown(format!("````html\n{source}\n````"), cx);
-                                    cx.new(|_| {
-                                        HtmlBlock::new(
-                                            source,
-                                            context.file_directory.clone(),
-                                            context.editor.clone(),
-                                            code,
+                                    new_html_block(source, &context, language_registry.clone(), cx)
+                                });
+                                RenderedSegment::Html(block.clone())
+                            }
+                            Segment::Include { destination, .. } => {
+                                let key = occurrences.take_document(&destination);
+                                let document = documents.entry(key).or_insert_with(|| {
+                                    cx.new(|cx| {
+                                        IncludedDocument::new(
+                                            destination,
+                                            context.clone(),
+                                            language_registry.clone(),
+                                            reveal_point,
+                                            cx,
                                         )
                                     })
                                 });
-                                RenderedSegment::Html(block.clone())
+                                // The comment may have moved since the file was first shown.
+                                document
+                                    .update(cx, |document, _| document.reveal_point = reveal_point);
+                                RenderedSegment::Include(document.clone())
                             }
                         })
                         .collect::<Vec<_>>();
@@ -357,11 +364,7 @@ impl RichComments {
                         placement: BlockPlacement::Replace(start..=end),
                         height: Some(height),
                         style: BlockStyle::Flex,
-                        render: render_group(
-                            segments,
-                            context.clone(),
-                            Point::new(group.start_row, 0),
-                        ),
+                        render: render_group(segments, context.clone(), reveal_point),
                         priority: 0,
                     }
                 })
@@ -374,6 +377,7 @@ impl RichComments {
         });
         self.rendered = rendered;
         self.html_blocks = html_blocks;
+        self.documents = documents;
     }
 
     /// The file's comments, and the rows of the cursors and selections, which keep the
@@ -441,6 +445,15 @@ impl BlockRenderContext {
     fn new(editor: &Editor, cx: &mut Context<Editor>) -> Self {
         let project = editor.project().cloned();
         let project_path = file_project_path(editor, cx);
+        Self::for_file(cx.entity().downgrade(), project, project_path, cx)
+    }
+
+    fn for_file(
+        editor: WeakEntity<Editor>,
+        project: Option<Entity<Project>>,
+        project_path: Option<ProjectPath>,
+        cx: &App,
+    ) -> Self {
         let mut file_directory = None;
         let mut worktree_directory = None;
         if let (Some(project), Some(project_path)) = (&project, &project_path) {
@@ -453,12 +466,48 @@ impl BlockRenderContext {
                 .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
         }
         Self {
-            editor: cx.entity().downgrade(),
+            editor,
             project,
             project_path,
             file_directory,
             worktree_directory,
         }
+    }
+
+    /// Opens a file named the way links and images name them, relative to this context's file.
+    fn open_buffer(
+        &self,
+        path: &str,
+        cx: &mut App,
+    ) -> Option<Task<anyhow::Result<Entity<Buffer>>>> {
+        let project = self.project.clone()?;
+        let decoded = urlencoding::decode(path)
+            .map(|decoded| decoded.into_owned())
+            .unwrap_or_else(|_| path.to_string());
+        let workspace_relative = ['/', '\\']
+            .iter()
+            .find_map(|prefix| decoded.strip_prefix(*prefix));
+        let project_path = self.project_path.as_ref().and_then(|source| {
+            resolve_project_path_for_preview_image(
+                &decoded,
+                workspace_relative,
+                source,
+                &project,
+                cx,
+            )
+        });
+        if let Some(project_path) = project_path {
+            return Some(project.update(cx, |project, cx| project.open_buffer(project_path, cx)));
+        }
+        // Outside the worktree, which only a local project can reach.
+        let directory = self.file_directory.as_ref()?;
+        if project.read(cx).is_remote() {
+            return None;
+        }
+        let absolute_path = directory.join(&decoded);
+        Some(project.update(cx, |project, cx| {
+            project.open_local_buffer(absolute_path, cx)
+        }))
     }
 
     fn open_url(&self, url: SharedString, window: &mut Window, cx: &mut App) {
@@ -510,10 +559,336 @@ fn file_project_path(editor: &Editor, cx: &App) -> Option<ProjectPath> {
     Some(ProjectPath::from_file(file.as_ref(), cx))
 }
 
+/// Counts repeated `html` blocks and includes, so that each keeps its own state.
+#[derive(Clone, Default)]
+struct Occurrences {
+    html: HashMap<String, usize>,
+    documents: HashMap<String, usize>,
+}
+
+impl Occurrences {
+    fn take_html(&mut self, source: &str) -> (String, usize) {
+        Self::take(&mut self.html, source)
+    }
+
+    fn take_document(&mut self, destination: &str) -> (String, usize) {
+        Self::take(&mut self.documents, destination)
+    }
+
+    fn take(counts: &mut HashMap<String, usize>, name: &str) -> (String, usize) {
+        let count = counts.entry(name.to_string()).or_default();
+        let key = (name.to_string(), *count);
+        *count += 1;
+        key
+    }
+
+    fn contains(counts: &HashMap<String, usize>, (name, number): &(String, usize)) -> bool {
+        counts.get(name).is_some_and(|count| number < count)
+    }
+}
+
+fn new_markdown(
+    text: String,
+    language_registry: Option<Arc<LanguageRegistry>>,
+    cx: &mut App,
+) -> Entity<Markdown> {
+    cx.new(|cx| {
+        Markdown::new_with_options(
+            text.into(),
+            language_registry,
+            None,
+            MarkdownOptions {
+                parse_html: true,
+                render_math: true,
+                render_mermaid_diagrams: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    })
+}
+
+/// The Markdown that shows the code of an `html` block.
+fn html_code(source: &str) -> String {
+    format!("````html\n{source}\n````")
+}
+
+fn new_html_block(
+    source: String,
+    context: &BlockRenderContext,
+    language_registry: Option<Arc<LanguageRegistry>>,
+    cx: &mut App,
+) -> Entity<HtmlBlock> {
+    let code = new_markdown(html_code(&source), language_registry, cx);
+    cx.new(|_| {
+        HtmlBlock::new(
+            source,
+            context.file_directory.clone(),
+            context.editor.clone(),
+            code,
+        )
+    })
+}
+
+/// A `.md` or `.html` file shown where a comment includes it.
+struct IncludedDocument {
+    destination: SharedString,
+    /// Resolves what the comment refers to, such as the link to the file itself.
+    source_context: BlockRenderContext,
+    /// Resolves what the included file refers to.
+    context: BlockRenderContext,
+    language_registry: Option<Arc<LanguageRegistry>>,
+    reveal_point: Point,
+    is_html: bool,
+    segments: Vec<RenderedSegment>,
+    html_blocks: HashMap<(String, usize), Entity<HtmlBlock>>,
+    message: Option<SharedString>,
+    _buffer_subscription: Option<Subscription>,
+    _load: Task<()>,
+}
+
+impl IncludedDocument {
+    fn new(
+        destination: String,
+        source_context: BlockRenderContext,
+        language_registry: Option<Arc<LanguageRegistry>>,
+        reveal_point: Point,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (path, _) = split_local_url_fragment(&destination);
+        let is_html = [".html", ".htm"]
+            .iter()
+            .any(|extension| path.to_ascii_lowercase().ends_with(extension));
+        let open = source_context.open_buffer(path, cx);
+        let load = cx.spawn(async move |this, cx| {
+            let buffer = match open {
+                Some(open) => open.await,
+                None => Err(anyhow::anyhow!("the commented file is not in a project")),
+            };
+            this.update(cx, |this, cx| match buffer {
+                Ok(buffer) => this.show(buffer, cx),
+                Err(error) => {
+                    this.message = Some(format!("Could not open the file: {error:#}").into());
+                    cx.notify();
+                }
+            })
+            .log_err();
+        });
+        Self {
+            destination: destination.into(),
+            context: source_context.clone(),
+            source_context,
+            language_registry,
+            reveal_point,
+            is_html,
+            segments: Vec::new(),
+            html_blocks: HashMap::new(),
+            message: Some("Loading…".into()),
+            _buffer_subscription: None,
+            _load: load,
+        }
+    }
+
+    fn show(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        self._buffer_subscription = Some(cx.subscribe(&buffer, |this, buffer, event, cx| {
+            if matches!(
+                event,
+                BufferEvent::Edited { .. } | BufferEvent::Reloaded | BufferEvent::FileHandleChanged
+            ) {
+                this.update_content(&buffer, cx);
+            }
+        }));
+        if let Some(project) = self.source_context.project.clone()
+            && let Some(file) = buffer.read(cx).file()
+        {
+            let project_path = ProjectPath::from_file(file.as_ref(), cx);
+            self.context = BlockRenderContext::for_file(
+                self.source_context.editor.clone(),
+                Some(project),
+                Some(project_path),
+                cx,
+            );
+        }
+        self.update_content(&buffer, cx);
+    }
+
+    fn update_content(&mut self, buffer: &Entity<Buffer>, cx: &mut Context<Self>) {
+        let buffer = buffer.read(cx);
+        let is_missing = buffer.file().is_some_and(|file| match file.disk_state() {
+            DiskState::Deleted => true,
+            // Opening a path where there is no file makes an empty buffer.
+            DiskState::New => buffer.is_empty(),
+            _ => false,
+        });
+        let message = if is_missing {
+            Some("File not found.")
+        } else if buffer.max_point().row as usize > MAX_RICH_COMMENT_LINES {
+            Some("The file is too long to show here.")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            self.message = Some(message.into());
+            self.segments.clear();
+            self.html_blocks.clear();
+            cx.notify();
+            return;
+        }
+        let text = buffer.text();
+        self.message = None;
+
+        let segments = if self.is_html {
+            vec![Segment::Html(text)]
+        } else {
+            split_html_blocks(&text)
+        };
+        let mut previous_markdown =
+            std::mem::take(&mut self.segments)
+                .into_iter()
+                .filter_map(|segment| match segment {
+                    RenderedSegment::Markdown(markdown) => Some(markdown),
+                    _ => None,
+                });
+        let mut previous_blocks = std::mem::take(&mut self.html_blocks);
+        let mut occurrences = Occurrences::default();
+        for segment in segments {
+            let text = match segment {
+                Segment::Markdown(text) => text,
+                // Included files do not include others, which could go round in circles.
+                Segment::Include { title, destination } => format!("[{title}]({destination})"),
+                Segment::Html(source) => {
+                    let key = if self.is_html {
+                        // The one page of an HTML file stays the same block as it is edited.
+                        (String::new(), 0)
+                    } else {
+                        occurrences.take_html(&source)
+                    };
+                    let block = match previous_blocks.remove(&key) {
+                        Some(block) => {
+                            let code = new_markdown(
+                                html_code(&source),
+                                self.language_registry.clone(),
+                                cx,
+                            );
+                            block.update(cx, |block, cx| block.set_source(source, code, cx));
+                            block
+                        }
+                        None => new_html_block(
+                            source,
+                            &self.context,
+                            self.language_registry.clone(),
+                            cx,
+                        ),
+                    };
+                    self.html_blocks.insert(key, block.clone());
+                    self.segments.push(RenderedSegment::Html(block));
+                    continue;
+                }
+            };
+            let markdown = match previous_markdown.next() {
+                Some(markdown) => {
+                    markdown.update(cx, |markdown, cx| markdown.reset(text.into(), cx));
+                    markdown
+                }
+                None => new_markdown(text, self.language_registry.clone(), cx),
+            };
+            self.segments.push(RenderedSegment::Markdown(markdown));
+        }
+        cx.notify();
+    }
+}
+
+impl Render for IncludedDocument {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
+        let destination = self.destination.clone();
+        let open = Button::new("open-included", destination.clone()).on_click({
+            let context = self.source_context.clone();
+            move |_, window, cx| context.open_url(destination.clone(), window, cx)
+        });
+        let message = self
+            .message
+            .clone()
+            .map(|message| div().px_2().child(message));
+        div()
+            .w_full()
+            // The editor would otherwise take the click and show the comment's text instead.
+            .child(div().flex().block_mouse_except_scroll().child(open))
+            .children(message)
+            .children(render_segments(
+                &self.segments,
+                &self.context,
+                self.reveal_point,
+                &style,
+            ))
+    }
+}
+
 #[derive(Clone)]
 enum RenderedSegment {
     Markdown(Entity<Markdown>),
     Html(Entity<HtmlBlock>),
+    Include(Entity<IncludedDocument>),
+}
+
+fn render_segments(
+    segments: &[RenderedSegment],
+    context: &BlockRenderContext,
+    reveal_point: Point,
+    style: &MarkdownStyle,
+) -> Vec<AnyElement> {
+    let markdown_element = |markdown: Entity<Markdown>| {
+        MarkdownElement::new(markdown, style.clone())
+            // Not called for clicks on links, which keeps the block rendered while following one.
+            .on_source_click({
+                let editor = context.editor.clone();
+                move |_, _, window, cx| {
+                    editor
+                        .update(cx, |editor, cx| {
+                            window.focus(&editor.focus_handle(cx), cx);
+                            editor.go_to_singleton_buffer_point_silently(reveal_point, window, cx);
+                        })
+                        .log_err();
+                    true
+                }
+            })
+            .on_url_click({
+                let context = context.clone();
+                move |url, window, cx| context.open_url(url, window, cx)
+            })
+            .image_resolver({
+                let context = context.clone();
+                move |destination, cx| {
+                    resolve_preview_image(
+                        destination,
+                        context.file_directory.as_deref(),
+                        context.worktree_directory.as_deref(),
+                        context.project.as_ref(),
+                        context.project_path.as_ref(),
+                        PathStyle::local(),
+                        cx,
+                    )
+                }
+            })
+    };
+    segments
+        .iter()
+        .map(|segment| match segment {
+            RenderedSegment::Markdown(markdown) => {
+                markdown_element(markdown.clone()).into_any_element()
+            }
+            // The editor must not take the clicks meant for the page, which would move the
+            // cursor into the comment. It still gets the scrolling.
+            RenderedSegment::Html(block) => div()
+                .w_full()
+                .block_mouse_except_scroll()
+                .child(block.clone())
+                .into_any_element(),
+            RenderedSegment::Include(document) => {
+                div().w_full().child(document.clone()).into_any_element()
+            }
+        })
+        .collect()
 }
 
 fn render_group(
@@ -527,62 +902,10 @@ fn render_group(
             block_context.window,
             block_context.app,
         );
-        let markdown_element = |markdown: Entity<Markdown>| {
-            MarkdownElement::new(markdown, style.clone())
-                // Not called for clicks on links, which keeps the block rendered while following one.
-                .on_source_click({
-                    let editor = context.editor.clone();
-                    move |_, _, window, cx| {
-                        editor
-                            .update(cx, |editor, cx| {
-                                window.focus(&editor.focus_handle(cx), cx);
-                                editor.go_to_singleton_buffer_point_silently(
-                                    reveal_point,
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .log_err();
-                        true
-                    }
-                })
-                .on_url_click({
-                    let context = context.clone();
-                    move |url, window, cx| context.open_url(url, window, cx)
-                })
-                .image_resolver({
-                    let context = context.clone();
-                    move |destination, cx| {
-                        resolve_preview_image(
-                            destination,
-                            context.file_directory.as_deref(),
-                            context.worktree_directory.as_deref(),
-                            context.project.as_ref(),
-                            context.project_path.as_ref(),
-                            PathStyle::local(),
-                            cx,
-                        )
-                    }
-                })
-        };
-        let elements = segments
+        let elements = render_segments(&segments, &context, reveal_point, &style);
+        let is_wide = segments
             .iter()
-            .map(|segment| match segment {
-                RenderedSegment::Markdown(markdown) => {
-                    markdown_element(markdown.clone()).into_any_element()
-                }
-                // The editor must not take the clicks meant for the page, which would move
-                // the cursor into the comment. It still gets the scrolling.
-                RenderedSegment::Html(block) => div()
-                    .w_full()
-                    .block_mouse_except_scroll()
-                    .child(block.clone())
-                    .into_any_element(),
-            })
-            .collect::<Vec<_>>();
-        let has_html = segments
-            .iter()
-            .any(|segment| matches!(segment, RenderedSegment::Html(_)));
+            .any(|segment| !matches!(segment, RenderedSegment::Markdown(_)));
         let width = block_context.max_width - block_context.anchor_x;
         let background = MarkdownPreviewSettings::get_global(block_context.app)
             .rich_comment_background
@@ -600,7 +923,7 @@ fn render_group(
                     .px_2()
                     .rounded_md()
                     .bg(background)
-                    .when(has_html, |this| this.w(width))
+                    .when(is_wide, |this| this.w(width))
                     .children(elements),
             )
             .into_any_element()

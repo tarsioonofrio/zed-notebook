@@ -1723,7 +1723,7 @@ pub(crate) fn resolve_preview_image(
         .then(|| ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))))
 }
 
-fn resolve_project_path_for_preview_image(
+pub(crate) fn resolve_project_path_for_preview_image(
     decoded_path: &str,
     workspace_relative_path: Option<&str>,
     source_project_path: &ProjectPath,

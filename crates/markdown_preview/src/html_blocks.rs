@@ -1,6 +1,6 @@
 //! `html` code blocks in rich comments, which run in a browser once the user asks for it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use editor::Editor;
 use gpui::{
@@ -16,6 +16,11 @@ pub enum Segment {
     Markdown(String),
     /// The contents of an `html` code block.
     Html(String),
+    /// A `.md` or `.html` file to show in place of the line.
+    Include {
+        title: String,
+        destination: String,
+    },
 }
 
 /// The fence that opens or closes a code block on this line, and what follows it.
@@ -29,8 +34,35 @@ fn fence(line: &str) -> Option<(&str, &str)> {
     Some((line.get(..length)?, line.get(length..)?.trim()))
 }
 
-/// Splits a comment around its `html` code blocks. A block that is never closed stays in the
-/// Markdown, so nothing can be run while it is still being written.
+/// A line holding only `![title](file)`, where the file is Markdown or HTML, shows that file.
+fn include(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim().strip_prefix("![")?;
+    let (title, rest) = rest.split_once("](")?;
+    let destination = rest.strip_suffix(')')?;
+    if destination.contains(char::is_whitespace)
+        || destination.contains("://")
+        || destination.starts_with("data:")
+    {
+        return None;
+    }
+    let path = Path::new(destination.split('#').next()?);
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    ["md", "markdown", "html", "htm"]
+        .contains(&extension.as_str())
+        .then_some((title, destination))
+}
+
+fn push_markdown(segments: &mut Vec<Segment>, text: &mut Vec<&str>) {
+    let markdown = text.join("\n");
+    if !markdown.trim().is_empty() {
+        segments.push(Segment::Markdown(markdown));
+    }
+    text.clear();
+}
+
+/// Splits a comment around its `html` code blocks and the lines that include a document. A block
+/// that is never closed stays in the Markdown, so nothing can be run while it is still being
+/// written.
 pub fn split_html_blocks(markdown: &str) -> Vec<Segment> {
     let lines = markdown.lines().collect::<Vec<_>>();
     let mut segments = Vec::new();
@@ -38,7 +70,15 @@ pub fn split_html_blocks(markdown: &str) -> Vec<Segment> {
     let mut row = 0;
     while let Some(line) = lines.get(row) {
         let Some((opening, info)) = fence(line) else {
-            text.push(*line);
+            if let Some((title, destination)) = include(line) {
+                push_markdown(&mut segments, &mut text);
+                segments.push(Segment::Include {
+                    title: title.to_string(),
+                    destination: destination.to_string(),
+                });
+            } else {
+                text.push(*line);
+            }
             row += 1;
             continue;
         };
@@ -53,11 +93,7 @@ pub fn split_html_blocks(markdown: &str) -> Vec<Segment> {
             .next()
             .is_some_and(|language| language.eq_ignore_ascii_case("html"));
         if is_html && closing.is_some() {
-            let markdown = text.join("\n");
-            if !markdown.trim().is_empty() {
-                segments.push(Segment::Markdown(markdown));
-            }
-            text.clear();
+            push_markdown(&mut segments, &mut text);
             if let Some(contents) = lines.get(row + 1..end - 1) {
                 segments.push(Segment::Html(contents.join("\n")));
             }
@@ -66,10 +102,7 @@ pub fn split_html_blocks(markdown: &str) -> Vec<Segment> {
         }
         row = end;
     }
-    let markdown = text.join("\n");
-    if !markdown.trim().is_empty() {
-        segments.push(Segment::Markdown(markdown));
-    }
+    push_markdown(&mut segments, &mut text);
     segments
 }
 
@@ -106,6 +139,19 @@ impl HtmlBlock {
             view: None,
             error: None,
         }
+    }
+
+    /// Takes new contents from the file the block comes from. A running page is stopped rather
+    /// than reloaded, as the user only asked for the old code to run.
+    pub fn set_source(&mut self, source: String, code: Entity<Markdown>, cx: &mut Context<Self>) {
+        if self.source == source {
+            return;
+        }
+        self.source = source;
+        self.code = code;
+        self.view = None;
+        self.error = None;
+        cx.notify();
     }
 
     fn is_running(&self, cx: &App) -> bool {
@@ -228,12 +274,35 @@ mod tests {
     }
 
     #[test]
+    fn splits_around_included_documents() {
+        assert_eq!(
+            split_html_blocks("before\n![Counter](docs/counter.md#use)\n![](page.HTML)"),
+            vec![
+                Segment::Markdown("before".into()),
+                Segment::Include {
+                    title: "Counter".into(),
+                    destination: "docs/counter.md#use".into(),
+                },
+                Segment::Include {
+                    title: String::new(),
+                    destination: "page.HTML".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn leaves_other_and_unfinished_blocks_alone() {
         for markdown in [
             "```html\n<script></script>",
             "````md\n```html\nx\n```\n````",
             "```rust\nlet a = 1;\n```",
             "plain",
+            "![photo](photo.png)",
+            "![remote](https://example.com/a.md)",
+            "see ![inline](a.md)",
+            "![a](a.md) ![b](b.md)",
+            "```\n![quoted](a.md)\n```",
         ] {
             assert_eq!(
                 split_html_blocks(markdown),
