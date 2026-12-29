@@ -640,6 +640,8 @@ struct IncludedDocument {
     language_registry: Option<Arc<LanguageRegistry>>,
     reveal_point: Point,
     is_html: bool,
+    /// Held so that the file stays open and keeps reporting its changes.
+    buffer: Option<Entity<Buffer>>,
     segments: Vec<RenderedSegment>,
     html_blocks: HashMap<(String, usize), Entity<HtmlBlock>>,
     message: Option<SharedString>,
@@ -681,6 +683,7 @@ impl IncludedDocument {
             language_registry,
             reveal_point,
             is_html,
+            buffer: None,
             segments: Vec::new(),
             html_blocks: HashMap::new(),
             message: Some("Loading…".into()),
@@ -710,6 +713,7 @@ impl IncludedDocument {
             );
         }
         self.update_content(&buffer, cx);
+        self.buffer = Some(buffer);
     }
 
     fn update_content(&mut self, buffer: &Entity<Buffer>, cx: &mut Context<Self>) {
@@ -1037,6 +1041,64 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use language::Buffer;
+    use project::FakeFs;
+    use util::path;
+
+    #[gpui::test]
+    async fn included_documents_follow_their_files(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({ "top.sv": "", "notes.md": "first" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let context = cx.update(|cx| {
+            let worktree_id = project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .map(|worktree| worktree.read(cx).id());
+            let project_path = worktree_id.map(|worktree_id| ProjectPath {
+                worktree_id,
+                path: util::rel_path::rel_path("top.sv").into(),
+            });
+            BlockRenderContext::for_file(
+                WeakEntity::new_invalid(),
+                Some(project.clone()),
+                project_path,
+                cx,
+            )
+        });
+        let mut include = |destination: &str| {
+            let context = context.clone();
+            cx.new(|cx| IncludedDocument::new(destination.into(), context, None, Point::zero(), cx))
+        };
+        let existing = include("notes.md");
+        let missing = include("later.md");
+        let text = |document: &Entity<IncludedDocument>, cx: &mut TestAppContext| {
+            document.read_with(cx, |document, cx| match document.segments.first() {
+                Some(RenderedSegment::Markdown(markdown)) => markdown.read(cx).source().to_string(),
+                _ => document.message.clone().unwrap_or_default().to_string(),
+            })
+        };
+
+        cx.run_until_parked();
+        assert_eq!(text(&existing, cx), "first");
+        assert_eq!(text(&missing, cx), "File not found.");
+
+        fs.insert_file(path!("/project/notes.md"), b"second".to_vec())
+            .await;
+        fs.insert_file(path!("/project/later.md"), b"created".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert_eq!(text(&existing, cx), "second");
+        assert_eq!(text(&missing, cx), "created");
+    }
 
     fn verilog_syntax() -> CommentSyntax {
         CommentSyntax {
