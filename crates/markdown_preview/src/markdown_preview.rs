@@ -40,6 +40,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    rich_comments::init(cx);
     workspace::register_serializable_item::<MarkdownPreviewView>(cx);
     workspace::source_selection::register::<MarkdownPreviewView>(cx, |view, _, cx| {
         let ranges = view.read(cx).source_selection(cx)?;

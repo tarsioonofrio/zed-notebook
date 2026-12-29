@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor::display_map::{
@@ -6,14 +8,19 @@ use editor::display_map::{
 };
 use editor::{Addon, Editor, EditorEvent};
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, Styled as _, Subscription, WeakEntity, Window, div,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
 use language::Point;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
+use project::{Project, ProjectPath};
+use util::ResultExt as _;
+use util::markdown::split_local_url_fragment;
+use util::paths::PathStyle;
 use workspace::Workspace;
 
 use crate::ToggleRichComments;
+use crate::markdown_preview_view::{open_preview_url, resolve_preview_image};
 
 /// Files longer than this are left alone, since the comments are re-scanned on every edit.
 const MAX_RICH_COMMENT_LINES: usize = 20_000;
@@ -212,7 +219,7 @@ impl RichComments {
             .collect();
         self.editor
             .update(cx, |editor, cx| editor.remove_blocks(ids, None, cx))
-            .ok();
+            .log_err();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -249,7 +256,7 @@ impl RichComments {
             let language_registry = buffer.read(cx).language_registry();
             let buffer_snapshot = buffer.read(cx).snapshot();
             let multi_buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
-            let editor_handle = cx.entity().downgrade();
+            let context = BlockRenderContext::new(editor, cx);
 
             let properties = to_insert
                 .iter()
@@ -280,7 +287,7 @@ impl RichComments {
                         style: BlockStyle::Flex,
                         render: render_group(
                             markdown,
-                            editor_handle.clone(),
+                            context.clone(),
                             Point::new(group.start_row, 0),
                         ),
                         priority: 0,
@@ -350,9 +357,92 @@ impl RichComments {
     }
 }
 
+/// What rendered comments need to resolve the links and images written in them.
+#[derive(Clone)]
+struct BlockRenderContext {
+    editor: WeakEntity<Editor>,
+    project: Option<Entity<Project>>,
+    project_path: Option<ProjectPath>,
+    file_directory: Option<PathBuf>,
+    worktree_directory: Option<PathBuf>,
+}
+
+impl BlockRenderContext {
+    fn new(editor: &Editor, cx: &mut Context<Editor>) -> Self {
+        let project = editor.project().cloned();
+        let project_path = file_project_path(editor, cx);
+        let mut file_directory = None;
+        let mut worktree_directory = None;
+        if let (Some(project), Some(project_path)) = (&project, &project_path) {
+            let project = project.read(cx);
+            file_directory = project
+                .absolute_path(project_path, cx)
+                .and_then(|path| path.parent().map(PathBuf::from));
+            worktree_directory = project
+                .worktree_for_id(project_path.worktree_id, cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
+        }
+        Self {
+            editor: cx.entity().downgrade(),
+            project,
+            project_path,
+            file_directory,
+            worktree_directory,
+        }
+    }
+
+    fn open_url(&self, url: SharedString, window: &mut Window, cx: &mut App) {
+        let (path, fragment) = split_local_url_fragment(url.as_ref());
+        if path.is_empty() {
+            return;
+        }
+        let path = SharedString::from(path);
+        let fragment = fragment.map(SharedString::from);
+        let Some(workspace) = self
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).workspace())
+        else {
+            return;
+        };
+        let trusted = match &self.project_path {
+            Some(project_path) => workspace.update(cx, |workspace, cx| {
+                workspace.request_link_source_trust(project_path.worktree_id, window, cx)
+            }),
+            None => Task::ready(true),
+        };
+        let file_directory = self.file_directory.clone();
+        let workspace = workspace.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                if trusted.await {
+                    cx.update(|window, cx| {
+                        open_preview_url(
+                            path,
+                            fragment,
+                            file_directory,
+                            None,
+                            &workspace,
+                            window,
+                            cx,
+                        );
+                    })
+                    .log_err();
+                }
+            })
+            .detach();
+    }
+}
+
+fn file_project_path(editor: &Editor, cx: &App) -> Option<ProjectPath> {
+    let buffer = editor.buffer().read(cx).as_singleton()?;
+    let file = buffer.read(cx).file()?;
+    Some(ProjectPath::from_file(file.as_ref(), cx))
+}
+
 fn render_group(
     markdown: Entity<Markdown>,
-    editor: WeakEntity<Editor>,
+    context: BlockRenderContext,
     reveal_point: Point,
 ) -> Arc<dyn Send + Sync + Fn(&mut BlockContext) -> gpui::AnyElement> {
     Arc::new(move |block_context| {
@@ -361,26 +451,80 @@ fn render_group(
             block_context.window,
             block_context.app,
         );
-        let editor = editor.clone();
+        let element = MarkdownElement::new(markdown.clone(), style)
+            // Not called for clicks on links, which keeps the block rendered while following one.
+            .on_source_click({
+                let editor = context.editor.clone();
+                move |_, _, window, cx| {
+                    editor
+                        .update(cx, |editor, cx| {
+                            window.focus(&editor.focus_handle(cx), cx);
+                            editor.go_to_singleton_buffer_point_silently(reveal_point, window, cx);
+                        })
+                        .log_err();
+                    true
+                }
+            })
+            .on_url_click({
+                let context = context.clone();
+                move |url, window, cx| context.open_url(url, window, cx)
+            })
+            .image_resolver({
+                let context = context.clone();
+                move |destination, cx| {
+                    resolve_preview_image(
+                        destination,
+                        context.file_directory.as_deref(),
+                        context.worktree_directory.as_deref(),
+                        context.project.as_ref(),
+                        context.project_path.as_ref(),
+                        PathStyle::local(),
+                        cx,
+                    )
+                }
+            });
         div()
-            .id(("rich-comment", reveal_point.row as usize))
             .pl(block_context.anchor_x)
             .max_w(block_context.max_width)
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                editor
-                    .update(cx, |editor, cx| {
-                        window.focus(&editor.focus_handle(cx), cx);
-                        editor.go_to_singleton_buffer_point_silently(reveal_point, window, cx);
-                    })
-                    .ok();
-            })
-            .child(MarkdownElement::new(markdown.clone(), style))
+            .child(element)
             .into_any_element()
     })
 }
 
+/// Files whose comments are shown rendered, so the mode survives closing and reopening them.
+#[derive(Default)]
+struct RichCommentFiles(HashSet<ProjectPath>);
+
+impl Global for RichCommentFiles {}
+
+pub fn init(cx: &mut App) {
+    cx.observe_new::<Editor>(|editor, _, cx| {
+        let Some(project_path) = file_project_path(editor, cx) else {
+            return;
+        };
+        let remembered = cx
+            .try_global::<RichCommentFiles>()
+            .is_some_and(|files| files.0.contains(&project_path));
+        if remembered {
+            let editor = cx.entity();
+            cx.defer(move |cx| enable(&editor, cx));
+        }
+    })
+    .detach();
+}
+
 pub fn register(workspace: &mut Workspace) {
     workspace.register_action(toggle);
+}
+
+fn enable(editor: &Entity<Editor>, cx: &mut App) {
+    if editor.read(cx).addon::<RichCommentsAddon>().is_some() {
+        return;
+    }
+    let controller = cx.new(|cx| RichComments::new(editor, cx));
+    editor.update(cx, |editor, _| {
+        editor.register_addon(RichCommentsAddon { controller });
+    });
 }
 
 fn toggle(
@@ -392,6 +536,7 @@ fn toggle(
     let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         return;
     };
+    let project_path = file_project_path(editor.read(cx), cx);
     let controller = editor
         .read(cx)
         .addon::<RichCommentsAddon>()
@@ -402,12 +547,19 @@ fn toggle(
             editor.update(cx, |editor, _| {
                 editor.unregister_addon::<RichCommentsAddon>()
             });
+            if let Some(project_path) = project_path {
+                cx.default_global::<RichCommentFiles>()
+                    .0
+                    .remove(&project_path);
+            }
         }
         None => {
-            let controller = cx.new(|cx| RichComments::new(&editor, cx));
-            editor.update(cx, |editor, _| {
-                editor.register_addon(RichCommentsAddon { controller });
-            });
+            enable(&editor, cx);
+            if let Some(project_path) = project_path {
+                cx.default_global::<RichCommentFiles>()
+                    .0
+                    .insert(project_path);
+            }
         }
     }
 }

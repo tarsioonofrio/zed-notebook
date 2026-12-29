@@ -1423,7 +1423,7 @@ fn handle_url_click(
     }
 }
 
-fn open_preview_url(
+pub(crate) fn open_preview_url(
     url: SharedString,
     fragment: Option<SharedString>,
     base_directory: Option<PathBuf>,
@@ -1650,7 +1650,7 @@ fn open_preview_path_with_position(
     task.detach_and_notify_err(workspace_for_error, window, cx);
 }
 
-fn resolve_preview_image(
+pub(crate) fn resolve_preview_image(
     dest_url: &str,
     base_directory: Option<&Path>,
     workspace_directory: Option<&Path>,
