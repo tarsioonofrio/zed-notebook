@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -169,13 +170,40 @@ pub struct Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         if let Some((mut child, profile)) = self.process.take() {
-            child.kill().log_err();
+            kill_tree(&mut child);
             std::thread::spawn(move || {
                 child.wait().log_err();
-                drop(profile);
+                remove_profile(profile);
             });
         }
     }
+}
+
+/// Chromium is a tree of processes that all write to the profile, so killing only the one we
+/// started leaves the others to recreate files while the profile is being removed.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: `killpg` is a plain system call. `spawn` made the child lead its own group, and
+    // the id cannot have been reused because the child has not been waited for.
+    unsafe {
+        if libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) == 0 {
+            return;
+        }
+    }
+    child.kill().log_err();
+}
+
+/// The rest of the tree is not ours to wait for, and may take a moment to die.
+fn remove_profile(profile: TempDir) {
+    let path = profile.keep();
+    for _ in 0..50 {
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    std::fs::remove_dir_all(&path).log_err();
 }
 
 impl Browser {
@@ -281,6 +309,7 @@ fn spawn(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    util::set_pre_exec_to_start_new_session(&mut command);
     // SAFETY: `fcntl` and `dup2` are plain system calls, so they are safe between fork and exec.
     unsafe {
         command.pre_exec(move || {
@@ -577,6 +606,52 @@ fn decode_frame(data: &str) -> Result<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test may block")]
+    fn dropping_the_browser_removes_a_profile_its_children_are_writing() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let path = profile.path().to_path_buf();
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(
+                r#"(i=0; while :; do mkdir -p "$0/cache" && : > "$0/cache/$i"; i=$((i+1)); done) & wait"#,
+            )
+            .arg(&path);
+        util::set_pre_exec_to_start_new_session(&mut command);
+        let child = command.spawn()?;
+        while !path.join("cache/10").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let (outgoing, _messages) = mpsc::channel();
+        drop(Browser {
+            connection: Connection {
+                outgoing,
+                next_id: Arc::default(),
+                session_id: None,
+                viewport: Arc::new(Mutex::new(Viewport {
+                    width: 1,
+                    height: 1,
+                    scale: 1.,
+                })),
+            },
+            process: Some((child, profile)),
+        });
+
+        for _ in 0..200 {
+            if !path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A writer that survived would put the directory back.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn web_pages_cannot_be_followed_into_local_files() {
