@@ -1236,6 +1236,7 @@ mod test {
                 first_line_indent: 0,
                 file_path: None,
                 line_range: None,
+                from_rendered_view: false,
             },
             editor::ClipboardSelection {
                 len: "line two\n".len(),
@@ -1243,6 +1244,7 @@ mod test {
                 first_line_indent: 0,
                 file_path: None,
                 line_range: None,
+                from_rendered_view: false,
             },
         ];
         cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
@@ -1277,6 +1279,7 @@ mod test {
                 first_line_indent: 0,
                 file_path: None,
                 line_range: None,
+                from_rendered_view: false,
             })
             .collect::<Vec<_>>();
         cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(

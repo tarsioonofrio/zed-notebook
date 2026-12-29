@@ -26,6 +26,25 @@ use util::ResultExt as _;
 /// Replies to a selection query are told apart by this id; other requests count up from one.
 const SELECTION_REQUEST_ID: u64 = 0;
 
+const SELECTION_SCRIPT: &str = r#"(() => {
+    const selection = getSelection();
+    const active = document.activeElement;
+    let before = "";
+    if (selection.rangeCount && document.body) {
+        const range = document.createRange();
+        range.setStart(document.body, 0);
+        const selected = selection.getRangeAt(0);
+        range.setEnd(selected.startContainer, selected.startOffset);
+        before = range.toString().slice(-400);
+    }
+    return JSON.stringify({
+        text: String(selection),
+        before,
+        url: location.href,
+        editable: Boolean(active && (active.isContentEditable || active.matches("input, textarea"))),
+    });
+})()"#;
+
 const PAGE_SCRIPT: &str = include_str!("page_script.js");
 const SCRIPT_WORLD: &str = "zed-preview";
 const SCRIPT_BINDING: &str = "__zedPreview";
@@ -71,7 +90,7 @@ impl Viewport {
 
 pub enum BrowserEvent {
     Frame(Arc<RenderImage>),
-    Selection(String),
+    Selection(Selection),
     /// The CSS name of the cursor the page wants under the pointer.
     Cursor(String),
     /// The user right-clicked and the page did not handle it itself.
@@ -85,6 +104,15 @@ pub enum BrowserEvent {
         context: i64,
         options: Vec<SelectOption>,
     },
+}
+
+pub struct Selection {
+    pub text: String,
+    /// What the page shows just before the selection.
+    pub before: String,
+    pub url: String,
+    /// Whether the selection is in something the user types into.
+    pub editable: bool,
 }
 
 pub struct SelectOption {
@@ -185,8 +213,7 @@ impl Browser {
     }
 
     pub fn request_selection(&self, context: Option<i64>) {
-        let mut parameters =
-            json!({ "expression": "String(window.getSelection())", "returnByValue": true });
+        let mut parameters = json!({ "expression": SELECTION_SCRIPT, "returnByValue": true });
         if let Some(context) = context {
             parameters["contextId"] = json!(context);
         }
@@ -459,7 +486,8 @@ fn read_events(
             _ if message["id"].as_u64() == Some(SELECTION_REQUEST_ID) => {
                 message["result"]["result"]["value"]
                     .as_str()
-                    .map(|text| BrowserEvent::Selection(text.to_string()))
+                    .and_then(|value| parse_selection(value).log_err())
+                    .map(BrowserEvent::Selection)
             }
             _ => None,
         };
@@ -477,6 +505,17 @@ fn may_follow(from: &str, to: &str) -> bool {
     to.starts_with("http://")
         || to.starts_with("https://")
         || (to.starts_with("file:") && from.starts_with("file:"))
+}
+
+fn parse_selection(value: &str) -> Result<Selection> {
+    let selection: Value = serde_json::from_str(value)?;
+    let string = |name: &str| selection[name].as_str().unwrap_or_default().to_string();
+    Ok(Selection {
+        text: string("text"),
+        before: string("before"),
+        url: string("url"),
+        editable: selection["editable"].as_bool().unwrap_or_default(),
+    })
 }
 
 fn parse_report(parameters: &Value) -> Result<BrowserEvent> {

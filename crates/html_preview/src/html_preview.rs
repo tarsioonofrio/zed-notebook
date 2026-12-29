@@ -1,5 +1,6 @@
 mod chromium;
 mod html_preview_view;
+mod source_location;
 
 use gpui::{App, actions};
 use workspace::Workspace;

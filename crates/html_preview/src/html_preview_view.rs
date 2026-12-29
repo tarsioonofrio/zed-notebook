@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use editor::ClipboardSelection;
 use file_icons::FileIcons;
 use futures::StreamExt as _;
 use gpui::{
@@ -18,7 +19,8 @@ use util::ResultExt as _;
 use workspace::item::Item;
 use workspace::{Pane, Workspace};
 
-use crate::chromium::{self, Browser, BrowserEvent, SelectOption, Viewport};
+use crate::chromium::{self, Browser, BrowserEvent, SelectOption, Selection, Viewport};
+use crate::source_location;
 use crate::{GoBack, GoForward, OpenPreview, OpenPreviewToTheSide, Reload};
 
 pub struct HtmlPreviewView {
@@ -159,11 +161,7 @@ impl HtmlPreviewView {
                         }
                         cx.notify();
                     }
-                    BrowserEvent::Selection(text) => {
-                        if !text.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }
-                    }
+                    BrowserEvent::Selection(selection) => this.copy(selection, cx),
                     BrowserEvent::Cursor(name) => {
                         this.cursor = cursor_style(&name);
                         cx.notify();
@@ -188,6 +186,69 @@ impl HtmlPreviewView {
             })
             .log_err();
         }));
+    }
+
+    /// Copies the selection and then, once it is found in the file, says where it came from,
+    /// so pasting into the agent panel references those lines.
+    fn copy(&mut self, selection: Selection, cx: &mut Context<Self>) {
+        let Selection {
+            text,
+            before,
+            url,
+            editable,
+        } = selection;
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        // What the user typed into the page is not in the file.
+        if editable {
+            return;
+        }
+        let Some(path) = url::Url::parse(&url)
+            .ok()
+            .filter(|url| url.scheme() == "file")
+            .and_then(|url| url.to_file_path().ok())
+        else {
+            return;
+        };
+        // The previewed file may have edits that are not saved; other pages the preview
+        // navigated to are read from disk.
+        let buffer = self.buffer.read(cx);
+        let buffer_text = buffer
+            .file()
+            .and_then(|file| file.as_local())
+            .filter(|file| file.abs_path(cx) == path)
+            .map(|_| buffer.text());
+        cx.spawn(async move |_, cx| {
+            let (text, path, line_range) = cx
+                .background_spawn(async move {
+                    let source = match buffer_text {
+                        Some(source) => source,
+                        None => std::fs::read_to_string(&path)?,
+                    };
+                    let line_range = source_location::locate(&source, &before, &text);
+                    anyhow::Ok((text, path, line_range))
+                })
+                .await?;
+            let Some(line_range) = line_range else {
+                return Ok(());
+            };
+            cx.update(|cx| {
+                // Something else may have been copied in the meantime.
+                let still_copied = cx
+                    .read_from_clipboard()
+                    .and_then(|clipboard| clipboard.text())
+                    .is_some_and(|copied| copied == text);
+                if still_copied {
+                    cx.write_to_clipboard(ClipboardSelection::clipboard_item_for_rendered_lines(
+                        text, path, line_range,
+                    ));
+                }
+            });
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn paste(&self, cx: &App) {

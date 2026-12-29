@@ -13,12 +13,33 @@ pub struct ClipboardSelection {
     pub file_path: Option<PathBuf>,
     #[serde(default)]
     pub line_range: Option<RangeInclusive<u32>>,
+    /// Whether the text was copied from a rendering of the file, such as a preview, and so is
+    /// not the text of those lines.
+    #[serde(default)]
+    pub from_rendered_view: bool,
 }
 
 impl ClipboardSelection {
-    /// Clipboard contents for `text` that a rendered view (a Markdown preview or a PDF)
-    /// produced from `range` of `buffer`. Pasting them into the agent panel then
-    /// creates a reference to the source file instead of inserting plain text.
+    /// Clipboard contents for `text` that a rendered view (such as a preview) produced from
+    /// `line_range` of the file at `file_path`. Pasting them into the agent panel then creates
+    /// a reference to the source file instead of inserting plain text.
+    pub fn clipboard_item_for_rendered_lines(
+        text: String,
+        file_path: PathBuf,
+        line_range: RangeInclusive<u32>,
+    ) -> gpui::ClipboardItem {
+        let selection = ClipboardSelection {
+            len: text.len(),
+            is_entire_line: false,
+            first_line_indent: 0,
+            file_path: Some(file_path),
+            line_range: Some(line_range),
+            from_rendered_view: true,
+        };
+        gpui::ClipboardItem::new_string_with_json_metadata(text, vec![selection])
+    }
+
+    /// Like [`Self::clipboard_item_for_rendered_lines`], for a `range` of `buffer`.
     pub fn clipboard_item_for_source_range(
         text: String,
         buffer: &gpui::Entity<language::Buffer>,
@@ -35,16 +56,10 @@ impl ClipboardSelection {
         } else {
             end.row
         };
-        let selection = ClipboardSelection {
-            len: text.len(),
-            is_entire_line: false,
-            first_line_indent: 0,
-            file_path: Some(file_path),
-            line_range: Some(start_row..=end_row),
-        };
-        Some(gpui::ClipboardItem::new_string_with_json_metadata(
+        Some(Self::clipboard_item_for_rendered_lines(
             text,
-            vec![selection],
+            file_path,
+            start_row..=end_row,
         ))
     }
 
@@ -84,6 +99,7 @@ impl ClipboardSelection {
             first_line_indent,
             file_path,
             line_range,
+            from_rendered_view: false,
         }
     }
 }
@@ -762,6 +778,7 @@ fn kill_ring_metadata_for_text(
                 first_line_indent: first_selection.first_line_indent,
                 file_path: None,
                 line_range: None,
+                from_rendered_view: false,
             }])
         }
     }

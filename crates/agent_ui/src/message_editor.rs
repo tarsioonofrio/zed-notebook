@@ -1203,7 +1203,8 @@ impl MessageEditor {
         // Insert creases for pasted clipboard selections that:
         // 1. Contain exactly one selection
         // 2. Have an associated file path
-        // 3. Span multiple lines (not single-line selections)
+        // 3. Span multiple lines, unless copied from a rendering of the file, where
+        //    the lines say more than the copied text
         // 4. Belong to a file that exists in the current project
         let should_insert_creases = util::maybe!({
             let selections = editor_clipboard_selections.as_ref()?;
@@ -1214,7 +1215,7 @@ impl MessageEditor {
             let file_path = selection.file_path.as_ref()?;
             let line_range = selection.line_range.as_ref()?;
 
-            if line_range.start() == line_range.end() {
+            if line_range.start() == line_range.end() && !selection.from_rendered_view {
                 return Some(false);
             }
 
