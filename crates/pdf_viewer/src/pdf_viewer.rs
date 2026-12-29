@@ -39,6 +39,18 @@ actions!(
         ZoomIn,
         /// Shrinks the PDF pages.
         ZoomOut,
+        /// Scrolls the PDF up by a few lines.
+        ScrollLineUp,
+        /// Scrolls the PDF down by a few lines.
+        ScrollLineDown,
+        /// Scrolls the PDF up by one screen.
+        ScrollPageUp,
+        /// Scrolls the PDF down by one screen.
+        ScrollPageDown,
+        /// Scrolls to the top of the PDF.
+        ScrollToTop,
+        /// Scrolls to the bottom of the PDF.
+        ScrollToBottom,
     ]
 );
 
@@ -46,6 +58,9 @@ const PDFIUM_LIBRARY_DIRECTORY_ENV: &str = "PDFIUM_LIBRARY_DIRECTORY";
 const BASE_PAGE_WIDTH: f32 = 900.0;
 const PAGE_SPACING: f32 = 16.0;
 const REVEAL_TOP_MARGIN: f32 = 120.0;
+const LINE_SCROLL_DISTANCE: f32 = 60.0;
+// Keeps the last lines of the previous screen visible after a page jump.
+const PAGE_SCROLL_OVERLAP: f32 = 40.0;
 const ZOOM_FACTOR: f32 = 1.25;
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 4.0;
@@ -801,6 +816,21 @@ impl PdfView {
         cx.notify();
     }
 
+    fn scroll_by(&mut self, distance: f32, cx: &mut Context<Self>) {
+        let max_offset_y = f32::from(self.scroll_handle.max_offset().y);
+        let offset_y = f32::from(self.scroll_handle.offset().y);
+        let new_offset_y = (offset_y - distance).clamp(-max_offset_y.max(0.0), 0.0);
+        self.scroll_handle
+            .set_offset(point(px(0.), px(new_offset_y)));
+        cx.notify();
+    }
+
+    fn scroll_by_page(&mut self, direction: f32, cx: &mut Context<Self>) {
+        let viewport_height = f32::from(self.scroll_handle.bounds().size.height);
+        let distance = (viewport_height - PAGE_SCROLL_OVERLAP).max(PAGE_SCROLL_OVERLAP);
+        self.scroll_by(direction * distance, cx);
+    }
+
     fn scroll_to_page(&mut self, page_index: usize, cx: &mut Context<Self>) {
         let PagesState::Rendered(pages) = &self.pages else {
             return;
@@ -1450,6 +1480,24 @@ impl Render for PdfView {
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
                 this.set_zoom(zoom_step(this.zoom, false), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| {
+                this.scroll_by(-LINE_SCROLL_DISTANCE, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, _, cx| {
+                this.scroll_by(LINE_SCROLL_DISTANCE, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollPageUp, _, cx| {
+                this.scroll_by_page(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollPageDown, _, cx| {
+                this.scroll_by_page(1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| {
+                this.scroll_by(f32::NEG_INFINITY, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| {
+                this.scroll_by(f32::INFINITY, cx);
             }))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().w_full().child(content))
