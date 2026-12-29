@@ -2595,6 +2595,11 @@ impl MarkdownElement {
                                 Ok(ix) | Err(ix) => ix,
                             };
                             if let Some(handler) = on_source_click.as_ref() {
+                                // A button inside the element, such as a diagram tab,
+                                // already took this click.
+                                if window.default_prevented() {
+                                    return;
+                                }
                                 let blocked = handler(source_index, event.click_count, window, cx);
                                 if blocked {
                                     markdown.selection = Selection::default();
