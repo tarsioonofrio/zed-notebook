@@ -6508,6 +6508,7 @@ mod tests {
                 "git_picker",
                 "go_to_line",
                 "highlights_tree_view",
+                "html",
                 "icon_theme_selector",
                 "image_viewer",
                 "journal",

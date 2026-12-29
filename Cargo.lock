@@ -8402,6 +8402,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "html_preview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "file_icons",
+ "futures 0.3.34",
+ "gpui",
+ "image",
+ "language",
+ "libc",
+ "log",
+ "multi_buffer",
+ "parking_lot",
+ "project",
+ "serde_json",
+ "smallvec",
+ "tempfile",
+ "ui",
+ "url",
+ "util",
+ "which",
+ "workspace",
+]
+
+[[package]]
 name = "html_to_markdown"
 version = "0.1.0"
 dependencies = [
@@ -23682,6 +23708,7 @@ dependencies = [
  "smol",
  "snippet_provider",
  "snippets_ui",
+ "html_preview",
  "svg_preview",
  "sysinfo 0.39.6",
  "system_specs",

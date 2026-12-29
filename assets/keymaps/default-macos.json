@@ -655,6 +655,23 @@
     },
   },
   {
+    "context": "Editor && (extension == html || extension == htm || extension == xhtml)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-k v": "html::OpenPreviewToTheSide",
+      "cmd-shift-v": "html::OpenPreview",
+    },
+  },
+  {
+    "context": "HtmlPreview",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-r": "html::Reload",
+      "cmd-[": "html::GoBack",
+      "cmd-]": "html::GoForward",
+    },
+  },
+  {
     "context": "Editor && extension == svg",
     "use_key_equivalents": true,
     "bindings": {

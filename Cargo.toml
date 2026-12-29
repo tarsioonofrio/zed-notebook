@@ -96,6 +96,7 @@ members = [
     "crates/gpui_tokio",
     "crates/grammars",
     "crates/hang_telemetry",
+    "crates/html_preview",
     "crates/html_to_markdown",
     "crates/http_client_tls",
     "crates/http_proxy",
@@ -467,6 +468,7 @@ snippets_ui = { path = "crates/snippets_ui" }
 sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
+html_preview = { path = "crates/html_preview" }
 svg_preview = { path = "crates/svg_preview" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
