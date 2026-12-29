@@ -1748,6 +1748,12 @@
       "ctrl-+": "pdf_viewer::ZoomIn",
       "ctrl--": "pdf_viewer::ZoomOut",
       "ctrl->": "agent::AddSelectionToThread",
+      "up": "pdf_viewer::ScrollLineUp",
+      "down": "pdf_viewer::ScrollLineDown",
+      "pageup": "pdf_viewer::ScrollPageUp",
+      "pagedown": "pdf_viewer::ScrollPageDown",
+      "home": "pdf_viewer::ScrollToTop",
+      "end": "pdf_viewer::ScrollToBottom",
     },
   },
 ]
