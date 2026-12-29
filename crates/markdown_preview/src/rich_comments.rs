@@ -9,12 +9,13 @@ use editor::display_map::{
 use editor::{Addon, Editor, EditorEvent};
 use gpui::{
     App, AppContext as _, Context, Entity, Focusable as _, Global, IntoElement as _,
-    ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 use language::Point;
 use language::language_settings::SoftWrap;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
 use project::{Project, ProjectPath};
+use theme::ActiveTheme as _;
 use util::ResultExt as _;
 use util::markdown::split_local_url_fragment;
 use util::paths::PathStyle;
@@ -496,7 +497,15 @@ fn render_group(
         div()
             .pl(block_context.anchor_x)
             .max_w(block_context.max_width)
-            .child(element)
+            .child(
+                // The negative margin keeps the text aligned with the code around the tint.
+                div()
+                    .ml(px(-8.))
+                    .px_2()
+                    .rounded_md()
+                    .bg(block_context.app.theme().colors().surface_background)
+                    .child(element),
+            )
             .into_any_element()
     })
 }
