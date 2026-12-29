@@ -6,8 +6,8 @@ use futures::StreamExt as _;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, ImageSource,
     IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage,
-    ScrollWheelEvent, Styled, Subscription, Task, Window, canvas, div, img,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent,
+    Styled, Subscription, Task, Window, canvas, div, img,
 };
 use language::{Buffer, BufferEvent};
 use multi_buffer::MultiBuffer;
@@ -227,7 +227,7 @@ impl HtmlPreviewView {
         );
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(browser) = &self.browser else {
             return;
         };
@@ -249,7 +249,7 @@ impl HtmlPreviewView {
             return;
         };
         let keystroke = &event.keystroke;
-        let shortcut = keystroke.modifiers.secondary();
+        let shortcut = keystroke.modifiers.secondary(cx);
         if shortcut && keystroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 browser.insert_text(&text);
@@ -258,14 +258,14 @@ impl HtmlPreviewView {
             if shortcut && matches!(keystroke.key.as_str(), "c" | "x") {
                 browser.request_selection();
             }
-            browser.dispatch_key(key_event("keyDown", keystroke));
+            browser.dispatch_key(key_event("keyDown", keystroke, shortcut));
         }
         cx.stop_propagation();
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(browser) = &self.browser {
-            browser.dispatch_key(key_event("keyUp", &event.keystroke));
+            browser.dispatch_key(key_event("keyUp", &event.keystroke, false));
             cx.stop_propagation();
         }
     }
@@ -353,7 +353,7 @@ fn modifier_mask(modifiers: Modifiers) -> u8 {
         | u8::from(modifiers.shift) << 3
 }
 
-fn key_event(kind: &str, keystroke: &Keystroke) -> Value {
+fn key_event(kind: &str, keystroke: &Keystroke, shortcut: bool) -> Value {
     let named = match keystroke.key.as_str() {
         "enter" => Some(("Enter", 13, Some("\r"))),
         "tab" => Some(("Tab", 9, None)),
@@ -398,7 +398,7 @@ fn key_event(kind: &str, keystroke: &Keystroke) -> Value {
             event["text"] = json!(text);
         }
         // Headless Chromium has no editing shortcuts of its own, so name the command.
-        if modifiers.secondary() {
+        if shortcut {
             let command = match keystroke.key.as_str() {
                 "a" => Some("selectAll"),
                 "x" => Some("cut"),
@@ -444,7 +444,7 @@ impl Render for HtmlPreviewView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
             .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .child(
