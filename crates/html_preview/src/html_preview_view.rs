@@ -7,13 +7,14 @@ use futures::StreamExt as _;
 use gpui::{
     Anchor, App, Bounds, ClipboardItem, Context, CursorStyle, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, ImageSource, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, RenderImage, ScrollEvent, Styled, Subscription, Task, WeakEntity, Window,
-    anchored, canvas, deferred, div, img,
+    KeystrokeEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, Styled, Subscription, Task,
+    WeakEntity, Window, anchored, canvas, deferred, div, img,
 };
 use language::{Buffer, BufferEvent};
 use multi_buffer::MultiBuffer;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use ui::{ContextMenu, prelude::*};
 use util::ResultExt as _;
 use workspace::item::Item;
@@ -23,9 +24,28 @@ use crate::chromium::{self, Browser, BrowserEvent, SelectOption, Selection, View
 use crate::source_location;
 use crate::{GoBack, GoForward, OpenPreview, OpenPreviewToTheSide, Reload};
 
+/// The page's height until it reports its own, and the limits on what it may report.
+const SNIPPET_HEIGHT: f32 = 160.;
+const SNIPPET_HEIGHTS: std::ops::RangeInclusive<f32> = 32.0..=600.;
+const SNIPPET_FILE: &str = "snippet.html";
+
+/// What the preview shows.
+enum Source {
+    /// A file of the project, in a pane of its own.
+    File(Entity<Buffer>),
+    /// A piece of HTML embedded in another view, written to a temporary file.
+    Snippet {
+        /// `None` if the file could not be written.
+        directory: Option<TempDir>,
+        return_focus: FocusHandle,
+    },
+}
+
 pub struct HtmlPreviewView {
     focus_handle: FocusHandle,
-    buffer: Entity<Buffer>,
+    source: Source,
+    content_height: f32,
+    stopped: bool,
     /// Where the page was last painted, used to translate mouse positions.
     bounds: Bounds<Pixels>,
     viewport: Option<Viewport>,
@@ -39,7 +59,7 @@ pub struct HtmlPreviewView {
     /// Whether the page saw the left button go down, and so is owed its release.
     left_pressed: bool,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: Vec<Subscription>,
 }
 
 impl HtmlPreviewView {
@@ -49,6 +69,38 @@ impl HtmlPreviewView {
                 BufferEvent::Saved | BufferEvent::Reloaded => this.reload(),
                 _ => {}
             });
+        let mut this = Self::with_source(Source::File(buffer), window, cx);
+        this._subscriptions.push(buffer_subscription);
+        this
+    }
+
+    /// A view of `html` to embed in another one. Relative paths in it start at
+    /// `base_directory`, and pressing escape in it focuses `return_focus`.
+    pub fn snippet(
+        html: &str,
+        base_directory: Option<&Path>,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (directory, error) = match write_snippet(html, base_directory) {
+            Ok(directory) => (Some(directory), None),
+            Err(error) => (None, Some(SharedString::from(format!("{error:#}")))),
+        };
+        let source = Source::Snippet {
+            directory,
+            return_focus,
+        };
+        let mut this = Self::with_source(source, window, cx);
+        this.error = error;
+        // Keys are taken before the keymap sees them, as the view around this one would
+        // otherwise act on them: an editor would delete text on backspace.
+        let listener = cx.listener(Self::intercept_keystroke);
+        this._subscriptions.push(cx.intercept_keystrokes(listener));
+        this
+    }
+
+    fn with_source(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let release_subscription = cx.on_release_in(window, |this, window, _| {
             if let Some(frame) = this.frame.take() {
                 window.drop_image(frame).log_err();
@@ -56,7 +108,9 @@ impl HtmlPreviewView {
         });
         Self {
             focus_handle: cx.focus_handle(),
-            buffer,
+            source,
+            content_height: SNIPPET_HEIGHT,
+            stopped: false,
             bounds: Bounds::default(),
             viewport: None,
             browser: None,
@@ -67,8 +121,69 @@ impl HtmlPreviewView {
             pointer: Point::default(),
             left_pressed: false,
             context_menu: None,
-            _subscriptions: [buffer_subscription, release_subscription],
+            _subscriptions: vec![release_subscription],
         }
+    }
+
+    pub fn error(&self) -> Option<SharedString> {
+        self.error.clone()
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Closes the browser and keeps showing the last thing it painted.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stopped = true;
+        self.session = None;
+        self.browser = None;
+        self.context_menu = None;
+        self.cursor = CursorStyle::Arrow;
+        cx.notify();
+    }
+
+    fn buffer(&self) -> Option<&Entity<Buffer>> {
+        match &self.source {
+            Source::File(buffer) => Some(buffer),
+            Source::Snippet { .. } => None,
+        }
+    }
+
+    fn intercept_keystroke(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Source::Snippet { return_focus, .. } = &self.source else {
+            return;
+        };
+        if self.browser.is_none() || !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            window.focus(return_focus, cx);
+        } else {
+            self.send_key(keystroke, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    fn send_key(&self, keystroke: &Keystroke, cx: &App) {
+        let Some(browser) = &self.browser else {
+            return;
+        };
+        let shortcut = keystroke.modifiers.secondary(cx);
+        if shortcut && keystroke.key == "v" {
+            self.paste(cx);
+            return;
+        }
+        if shortcut && matches!(keystroke.key.as_str(), "c" | "x") {
+            browser.request_selection(None);
+        }
+        browser.dispatch_key(key_event("keyDown", keystroke, shortcut));
     }
 
     pub fn is_html_buffer(buffer: &Entity<MultiBuffer>, cx: &App) -> bool {
@@ -95,6 +210,9 @@ impl HtmlPreviewView {
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
+        if self.stopped {
+            return;
+        }
         let viewport = Viewport {
             width: f32::from(bounds.size.width).floor() as u32,
             height: f32::from(bounds.size.height).floor() as u32,
@@ -115,12 +233,17 @@ impl HtmlPreviewView {
     }
 
     fn start(&mut self, viewport: Viewport, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self
-            .buffer
-            .read(cx)
-            .file()
-            .and_then(|file| file.as_local())
-            .and_then(|file| url::Url::from_file_path(file.abs_path(cx)).ok());
+        let path = match &self.source {
+            Source::File(buffer) => buffer
+                .read(cx)
+                .file()
+                .and_then(|file| file.as_local())
+                .map(|file| file.abs_path(cx)),
+            Source::Snippet { directory, .. } => directory
+                .as_ref()
+                .map(|directory| directory.path().join(SNIPPET_FILE)),
+        };
+        let url = path.and_then(|path| url::Url::from_file_path(path).ok());
         let Some(url) = url else {
             self.error = Some("Only local files can be previewed.".into());
             cx.notify();
@@ -162,6 +285,14 @@ impl HtmlPreviewView {
                         cx.notify();
                     }
                     BrowserEvent::Selection(selection) => this.copy(selection, cx),
+                    BrowserEvent::Height(height) => {
+                        let height = height.clamp(*SNIPPET_HEIGHTS.start(), *SNIPPET_HEIGHTS.end());
+                        // Small changes are ignored, so a page cannot keep resizing itself.
+                        if (height - this.content_height).abs() > 2. {
+                            this.content_height = height;
+                            cx.notify();
+                        }
+                    }
                     BrowserEvent::Cursor(name) => {
                         this.cursor = cursor_style(&name);
                         cx.notify();
@@ -201,10 +332,10 @@ impl HtmlPreviewView {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        // What the user typed into the page is not in the file.
-        if editable {
+        // What the user typed into the page is not in the file, and neither is a snippet.
+        let Some(buffer) = self.buffer().filter(|_| !editable) else {
             return;
-        }
+        };
         let Some(path) = url::Url::parse(&url)
             .ok()
             .filter(|url| url.scheme() == "file")
@@ -214,7 +345,7 @@ impl HtmlPreviewView {
         };
         // The previewed file may have edits that are not saved; other pages the preview
         // navigated to are read from disk.
-        let buffer = self.buffer.read(cx);
+        let buffer = buffer.read(cx);
         let buffer_text = buffer
             .file()
             .and_then(|file| file.as_local())
@@ -443,6 +574,10 @@ impl HtmlPreviewView {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // An embedded page lets the view around it scroll until it is focused.
+        if matches!(self.source, Source::Snippet { .. }) && !self.focus_handle.is_focused(window) {
+            return;
+        }
         let Some(browser) = &self.browser else {
             return;
         };
@@ -461,22 +596,10 @@ impl HtmlPreviewView {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Keys typed into an open menu bubble through here.
-        if !self.focus_handle.is_focused(window) {
+        if !self.focus_handle.is_focused(window) || self.browser.is_none() {
             return;
         }
-        let Some(browser) = &self.browser else {
-            return;
-        };
-        let keystroke = &event.keystroke;
-        let shortcut = keystroke.modifiers.secondary(cx);
-        if shortcut && keystroke.key == "v" {
-            self.paste(cx);
-        } else {
-            if shortcut && matches!(keystroke.key.as_str(), "c" | "x") {
-                browser.request_selection(None);
-            }
-            browser.dispatch_key(key_event("keyDown", keystroke, shortcut));
-        }
+        self.send_key(&event.keystroke, cx);
         cx.stop_propagation();
     }
 
@@ -491,7 +614,7 @@ impl HtmlPreviewView {
 
     fn find_in_pane(pane: &Pane, buffer: &Entity<Buffer>, cx: &App) -> Option<usize> {
         pane.items_of_type::<Self>()
-            .find(|view| view.read(cx).buffer == *buffer)
+            .find(|view| view.read(cx).buffer() == Some(buffer))
             .and_then(|view| pane.index_for_item(&view))
     }
 
@@ -578,6 +701,22 @@ fn on_browser(
         })
         .log_err();
     }
+}
+
+fn write_snippet(html: &str, base_directory: Option<&Path>) -> anyhow::Result<TempDir> {
+    let directory = tempfile::Builder::new()
+        .prefix("zed-html-snippet-")
+        .tempdir()?;
+    let base = base_directory
+        .and_then(|base| url::Url::from_directory_path(base).ok())
+        .map(|base| format!("<base href=\"{base}\">\n"))
+        .unwrap_or_default();
+    let document = format!(
+        "<!doctype html>\n<meta charset=\"utf-8\">\n{base}<style>body {{ margin: 8px; \
+         font-family: sans-serif; background: white; color: black }}</style>\n{html}"
+    );
+    std::fs::write(directory.path().join(SNIPPET_FILE), document)?;
+    Ok(directory)
 }
 
 fn cursor_style(css: &str) -> CursorStyle {
@@ -683,7 +822,10 @@ impl Render for HtmlPreviewView {
             .key_context("HtmlPreview")
             .track_focus(&self.focus_handle)
             .relative()
-            .size_full()
+            .map(|this| match self.source {
+                Source::File(_) => this.size_full(),
+                Source::Snippet { .. } => this.w_full().h(px(self.content_height)),
+            })
             .overflow_hidden()
             .cursor(self.cursor)
             .bg(cx.theme().colors().editor_background)
@@ -751,7 +893,7 @@ impl Item for HtmlPreviewView {
     type Event = ();
 
     fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
-        self.buffer
+        self.buffer()?
             .read(cx)
             .file()
             .and_then(|file| FileIcons::get_icon(file.path().as_std_path(), cx))
@@ -760,10 +902,12 @@ impl Item for HtmlPreviewView {
     }
 
     fn tab_content_text(&self, _: usize, cx: &App) -> SharedString {
-        self.buffer.read(cx).file().map_or_else(
-            || "HTML Preview".into(),
-            |file| format!("Preview {}", file.file_name(cx)).into(),
-        )
+        self.buffer()
+            .and_then(|buffer| buffer.read(cx).file())
+            .map_or_else(
+                || "HTML Preview".into(),
+                |file| format!("Preview {}", file.file_name(cx)).into(),
+            )
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {

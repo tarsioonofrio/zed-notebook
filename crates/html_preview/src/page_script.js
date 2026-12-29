@@ -64,6 +64,20 @@
         });
     }, true);
 
+    // An embedded page is given the height of its content.
+    if (window === top) {
+        addEventListener("DOMContentLoaded", () => {
+            const body = document.body;
+            if (!body) return;
+            const measure = () => {
+                const margin = parseFloat(getComputedStyle(body).marginBottom) || 0;
+                const height = Math.ceil(body.getBoundingClientRect().bottom + scrollY + margin);
+                report({ kind: "height", height });
+            };
+            new ResizeObserver(measure).observe(body);
+        });
+    }
+
     globalThis.zedChooseOption = index => {
         if (!select || select.selectedIndex === index) return;
         select.selectedIndex = index;

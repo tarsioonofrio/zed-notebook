@@ -91,6 +91,8 @@ impl Viewport {
 pub enum BrowserEvent {
     Frame(Arc<RenderImage>),
     Selection(Selection),
+    /// How tall the page's content is, in CSS pixels.
+    Height(f32),
     /// The CSS name of the cursor the page wants under the pointer.
     Cursor(String),
     /// The user right-clicked and the page did not handle it itself.
@@ -533,6 +535,11 @@ fn parse_report(parameters: &Value) -> Result<BrowserEvent> {
                 .as_str()
                 .context("a cursor report without a cursor")?
                 .to_string(),
+        ),
+        Some("height") => BrowserEvent::Height(
+            report["height"]
+                .as_f64()
+                .context("a height report without a height")? as f32,
         ),
         Some("menu") => BrowserEvent::ContextMenu {
             context,

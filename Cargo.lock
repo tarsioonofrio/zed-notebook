@@ -10932,6 +10932,7 @@ dependencies = [
  "editor",
  "fs",
  "gpui",
+ "html_preview",
  "language",
  "log",
  "markdown",

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,9 +7,11 @@ use editor::display_map::{
     BlockContext, BlockId, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId,
 };
 use editor::{Addon, Editor, EditorEvent};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, Global, Hsla, IntoElement as _,
-    ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    App, AppContext as _, Context, Entity, Focusable as _, Global, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, px,
 };
 use language::Point;
 use language::language_settings::SoftWrap;
@@ -23,6 +25,7 @@ use util::paths::PathStyle;
 use workspace::Workspace;
 
 use crate::ToggleRichComments;
+use crate::html_blocks::{HtmlBlock, Segment, split_html_blocks};
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::markdown_preview_view::{open_preview_url, resolve_preview_image};
 
@@ -196,6 +199,9 @@ struct RenderedGroup {
 struct RichComments {
     editor: WeakEntity<Editor>,
     rendered: Vec<RenderedGroup>,
+    /// Kept apart from the blocks that show them, so that a page keeps running while its
+    /// comment is being edited elsewhere or has the cursor. The number tells equal ones apart.
+    html_blocks: HashMap<(String, usize), Entity<HtmlBlock>>,
     _subscription: Subscription,
 }
 
@@ -210,6 +216,7 @@ impl RichComments {
         let mut this = Self {
             editor: editor.downgrade(),
             rendered: Vec::new(),
+            html_blocks: HashMap::new(),
             _subscription: subscription,
         };
         this.refresh(cx);
@@ -222,6 +229,7 @@ impl RichComments {
             .drain(..)
             .map(|rendered| rendered.block_id)
             .collect();
+        self.html_blocks.clear();
         self.editor
             .update(cx, |editor, cx| editor.remove_blocks(ids, None, cx))
             .log_err();
@@ -233,6 +241,7 @@ impl RichComments {
         };
         let mut previous = std::mem::take(&mut self.rendered);
         let mut rendered = Vec::new();
+        let mut html_blocks = std::mem::take(&mut self.html_blocks);
 
         editor.update(cx, |editor, cx| {
             // Unfolding from the gutter removes a block without telling us, so forget those
@@ -243,13 +252,34 @@ impl RichComments {
                     .block_for_id(BlockId::Custom(existing.block_id))
                     .is_some()
             });
-            let wanted = Self::wanted_groups(editor, cx);
+            let (groups, selected_rows) = Self::comment_groups(editor, cx);
+
+            // How many times each `html` block appears before each group.
+            let mut occurrences = HashMap::<String, usize>::new();
+            let mut wanted = Vec::new();
+            for group in groups {
+                let previous_occurrences = occurrences.clone();
+                for segment in split_html_blocks(&group.markdown) {
+                    if let Segment::Html(source) = segment {
+                        *occurrences.entry(source).or_default() += 1;
+                    }
+                }
+                let is_selected = selected_rows
+                    .iter()
+                    .any(|rows| rows.start <= group.end_row && rows.end >= group.start_row);
+                if !is_selected {
+                    wanted.push((group, previous_occurrences));
+                }
+            }
+            html_blocks.retain(|(source, number), _| {
+                occurrences.get(source).is_some_and(|count| number < count)
+            });
 
             let mut to_insert = Vec::new();
-            for group in wanted {
+            for (group, occurrences) in wanted {
                 match previous.iter().position(|existing| existing.group == group) {
                     Some(position) => rendered.push(previous.swap_remove(position)),
-                    None => to_insert.push(group),
+                    None => to_insert.push((group, occurrences)),
                 }
             }
             if !previous.is_empty() {
@@ -273,21 +303,50 @@ impl RichComments {
 
             let properties = to_insert
                 .iter()
-                .map(|group| {
-                    let markdown = cx.new(|cx| {
-                        Markdown::new_with_options(
-                            group.markdown.clone().into(),
-                            language_registry.clone(),
-                            None,
-                            MarkdownOptions {
-                                parse_html: true,
-                                render_math: true,
-                                render_mermaid_diagrams: true,
-                                ..Default::default()
-                            },
-                            cx,
-                        )
-                    });
+                .map(|(group, occurrences)| {
+                    let mut occurrences = occurrences.clone();
+                    let new_markdown = |text: String, cx: &mut Context<Editor>| {
+                        cx.new(|cx| {
+                            Markdown::new_with_options(
+                                text.into(),
+                                language_registry.clone(),
+                                None,
+                                MarkdownOptions {
+                                    parse_html: true,
+                                    render_math: true,
+                                    render_mermaid_diagrams: true,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        })
+                    };
+                    let segments = split_html_blocks(&group.markdown)
+                        .into_iter()
+                        .map(|segment| match segment {
+                            Segment::Markdown(text) => {
+                                RenderedSegment::Markdown(new_markdown(text, cx))
+                            }
+                            Segment::Html(source) => {
+                                let number = occurrences.entry(source.clone()).or_default();
+                                let key = (source.clone(), *number);
+                                *number += 1;
+                                let block = html_blocks.entry(key).or_insert_with(|| {
+                                    let code =
+                                        new_markdown(format!("````html\n{source}\n````"), cx);
+                                    cx.new(|_| {
+                                        HtmlBlock::new(
+                                            source,
+                                            context.file_directory.clone(),
+                                            context.editor.clone(),
+                                            code,
+                                        )
+                                    })
+                                });
+                                RenderedSegment::Html(block.clone())
+                            }
+                        })
+                        .collect::<Vec<_>>();
                     let start = multi_buffer_snapshot.anchor_before(Point::new(group.start_row, 0));
                     let end = multi_buffer_snapshot.anchor_after(Point::new(
                         group.end_row,
@@ -299,7 +358,7 @@ impl RichComments {
                         height: Some(height),
                         style: BlockStyle::Flex,
                         render: render_group(
-                            markdown,
+                            segments,
                             context.clone(),
                             Point::new(group.start_row, 0),
                         ),
@@ -309,24 +368,29 @@ impl RichComments {
                 .collect::<Vec<_>>();
 
             let ids = editor.insert_blocks(properties, None, cx);
-            for (group, block_id) in to_insert.into_iter().zip(ids) {
+            for ((group, _), block_id) in to_insert.into_iter().zip(ids) {
                 rendered.push(RenderedGroup { group, block_id });
             }
         });
         self.rendered = rendered;
+        self.html_blocks = html_blocks;
     }
 
-    /// Comments to render, leaving out those the cursor or a selection touches.
-    fn wanted_groups(editor: &mut Editor, cx: &mut Context<Editor>) -> Vec<CommentGroup> {
+    /// The file's comments, and the rows of the cursors and selections, which keep the
+    /// comments they touch from being rendered.
+    fn comment_groups(
+        editor: &mut Editor,
+        cx: &mut Context<Editor>,
+    ) -> (Vec<CommentGroup>, Vec<Range<u32>>) {
         let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
-            return Vec::new();
+            return Default::default();
         };
         let snapshot = buffer.read(cx).snapshot();
         if snapshot.max_point().row as usize > MAX_RICH_COMMENT_LINES {
-            return Vec::new();
+            return Default::default();
         }
         let Some(scope) = snapshot.language_scope_at(0usize) else {
-            return Vec::new();
+            return Default::default();
         };
         let syntax = CommentSyntax {
             line_prefixes: scope
@@ -359,14 +423,7 @@ impl RichComments {
             })
             .collect::<Vec<_>>();
 
-        groups
-            .into_iter()
-            .filter(|group| {
-                !selected_rows
-                    .iter()
-                    .any(|rows| rows.start <= group.end_row && rows.end >= group.start_row)
-            })
-            .collect()
+        (groups, selected_rows)
     }
 }
 
@@ -453,8 +510,14 @@ fn file_project_path(editor: &Editor, cx: &App) -> Option<ProjectPath> {
     Some(ProjectPath::from_file(file.as_ref(), cx))
 }
 
+#[derive(Clone)]
+enum RenderedSegment {
+    Markdown(Entity<Markdown>),
+    Html(Entity<HtmlBlock>),
+}
+
 fn render_group(
-    markdown: Entity<Markdown>,
+    segments: Vec<RenderedSegment>,
     context: BlockRenderContext,
     reveal_point: Point,
 ) -> Arc<dyn Send + Sync + Fn(&mut BlockContext) -> gpui::AnyElement> {
@@ -464,38 +527,63 @@ fn render_group(
             block_context.window,
             block_context.app,
         );
-        let element = MarkdownElement::new(markdown.clone(), style)
-            // Not called for clicks on links, which keeps the block rendered while following one.
-            .on_source_click({
-                let editor = context.editor.clone();
-                move |_, _, window, cx| {
-                    editor
-                        .update(cx, |editor, cx| {
-                            window.focus(&editor.focus_handle(cx), cx);
-                            editor.go_to_singleton_buffer_point_silently(reveal_point, window, cx);
-                        })
-                        .log_err();
-                    true
+        let markdown_element = |markdown: Entity<Markdown>| {
+            MarkdownElement::new(markdown, style.clone())
+                // Not called for clicks on links, which keeps the block rendered while following one.
+                .on_source_click({
+                    let editor = context.editor.clone();
+                    move |_, _, window, cx| {
+                        editor
+                            .update(cx, |editor, cx| {
+                                window.focus(&editor.focus_handle(cx), cx);
+                                editor.go_to_singleton_buffer_point_silently(
+                                    reveal_point,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .log_err();
+                        true
+                    }
+                })
+                .on_url_click({
+                    let context = context.clone();
+                    move |url, window, cx| context.open_url(url, window, cx)
+                })
+                .image_resolver({
+                    let context = context.clone();
+                    move |destination, cx| {
+                        resolve_preview_image(
+                            destination,
+                            context.file_directory.as_deref(),
+                            context.worktree_directory.as_deref(),
+                            context.project.as_ref(),
+                            context.project_path.as_ref(),
+                            PathStyle::local(),
+                            cx,
+                        )
+                    }
+                })
+        };
+        let elements = segments
+            .iter()
+            .map(|segment| match segment {
+                RenderedSegment::Markdown(markdown) => {
+                    markdown_element(markdown.clone()).into_any_element()
                 }
+                // The editor must not take the clicks meant for the page, which would move
+                // the cursor into the comment. It still gets the scrolling.
+                RenderedSegment::Html(block) => div()
+                    .w_full()
+                    .block_mouse_except_scroll()
+                    .child(block.clone())
+                    .into_any_element(),
             })
-            .on_url_click({
-                let context = context.clone();
-                move |url, window, cx| context.open_url(url, window, cx)
-            })
-            .image_resolver({
-                let context = context.clone();
-                move |destination, cx| {
-                    resolve_preview_image(
-                        destination,
-                        context.file_directory.as_deref(),
-                        context.worktree_directory.as_deref(),
-                        context.project.as_ref(),
-                        context.project_path.as_ref(),
-                        PathStyle::local(),
-                        cx,
-                    )
-                }
-            });
+            .collect::<Vec<_>>();
+        let has_html = segments
+            .iter()
+            .any(|segment| matches!(segment, RenderedSegment::Html(_)));
+        let width = block_context.max_width - block_context.anchor_x;
         let background = MarkdownPreviewSettings::get_global(block_context.app)
             .rich_comment_background
             .map_or_else(
@@ -512,7 +600,8 @@ fn render_group(
                     .px_2()
                     .rounded_md()
                     .bg(background)
-                    .child(element),
+                    .when(has_html, |this| this.w(width))
+                    .children(elements),
             )
             .into_any_element()
     })
