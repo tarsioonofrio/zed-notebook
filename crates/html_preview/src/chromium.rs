@@ -613,11 +613,12 @@ mod tests {
     fn dropping_the_browser_removes_a_profile_its_children_are_writing() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let path = profile.path().to_path_buf();
+        // `true`, because a shell exits when a redirection on the builtin `:` fails.
         let mut command = std::process::Command::new("sh");
         command
             .arg("-c")
             .arg(
-                r#"(i=0; while :; do mkdir -p "$0/cache" && : > "$0/cache/$i"; i=$((i+1)); done) & wait"#,
+                r#"(i=0; while :; do mkdir -p "$0/cache" && true > "$0/cache/$i"; i=$((i+1)); done) & wait"#,
             )
             .arg(&path);
         util::set_pre_exec_to_start_new_session(&mut command);
