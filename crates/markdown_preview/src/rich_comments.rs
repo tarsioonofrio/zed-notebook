@@ -262,6 +262,7 @@ impl RichComments {
                             MarkdownOptions {
                                 parse_html: true,
                                 render_math: true,
+                                render_mermaid_diagrams: true,
                                 ..Default::default()
                             },
                             cx,
@@ -365,8 +366,6 @@ fn render_group(
             .id(("rich-comment", reveal_point.row as usize))
             .pl(block_context.anchor_x)
             .max_w(block_context.max_width)
-            .h(block_context.line_height * block_context.height as f32)
-            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 editor
                     .update(cx, |editor, cx| {

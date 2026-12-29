@@ -25,6 +25,13 @@ const MERMAID_ZOOM_STEP: f32 = 0.1;
 /// How many pixels of precise (trackpad) scroll make up one zoom tick.
 const PIXELS_PER_ZOOM_TICK: f32 = 20.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DiagramKind {
+    Mermaid,
+    /// WaveDrom timing diagrams, written as WaveJSON.
+    WaveDrom,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedMarkdownMermaidDiagram {
     pub(crate) content_range: Range<usize>,
@@ -33,6 +40,7 @@ pub(crate) struct ParsedMarkdownMermaidDiagram {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ParsedMarkdownMermaidDiagramContents {
+    pub(crate) kind: DiagramKind,
     pub(crate) contents: SharedString,
     pub(crate) scale: u32,
 }
@@ -224,11 +232,14 @@ impl CachedMermaidDiagram {
             async move |this, cx| {
                 let value = cx
                     .background_spawn(async move {
-                        let svg_string = mermaid_render::render_to_svg(
-                            &contents.contents,
-                            &mermaid_theme,
-                            &svg_renderer,
-                        )?;
+                        let svg_string = match contents.kind {
+                            DiagramKind::Mermaid => mermaid_render::render_to_svg(
+                                &contents.contents,
+                                &mermaid_theme,
+                                &svg_renderer,
+                            )?,
+                            DiagramKind::WaveDrom => render_wavedrom_to_svg(&contents.contents)?,
+                        };
                         let tree = svg_renderer
                             .parse_svg(svg_string.as_bytes())
                             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -373,9 +384,35 @@ fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
     }
 }
 
+fn render_wavedrom_to_svg(wave_json: &str) -> anyhow::Result<String> {
+    let mut output = Vec::new();
+    wavedrom::render_json5(wave_json, &mut output)
+        .map_err(|error| anyhow::anyhow!("invalid WaveDrom diagram: {error:?}"))?;
+    let mut svg = String::from_utf8(output)?;
+    // WaveDrom draws dark strokes on a transparent background, which is unreadable
+    // on dark themes.
+    let root_start = svg
+        .find("<svg")
+        .ok_or_else(|| anyhow::anyhow!("WaveDrom produced no SVG root"))?;
+    let root_end = svg
+        .get(root_start..)
+        .and_then(|root| root.find('>'))
+        .map(|offset| root_start + offset + 1)
+        .ok_or_else(|| anyhow::anyhow!("WaveDrom produced an unterminated SVG root"))?;
+    svg.insert_str(
+        root_end,
+        r#"<rect width="100%" height="100%" fill="white"/>"#,
+    );
+    Ok(svg)
+}
+
 fn parse_mermaid_info(info: &str) -> Option<u32> {
+    parse_diagram_info(info, "mermaid")
+}
+
+fn parse_diagram_info(info: &str, language: &str) -> Option<u32> {
     let mut parts = info.split_whitespace();
-    if parts.next()? != "mermaid" {
+    if parts.next()? != language {
         return None;
     }
 
@@ -401,15 +438,21 @@ pub(crate) fn extract_mermaid_diagrams(
         if !metadata.is_fenced_closed {
             continue;
         }
-        let scale = match kind {
-            CodeBlockKind::FencedLang(info) => match parse_mermaid_info(info.as_ref()) {
-                Some(scale) => scale,
-                None => continue,
-            },
+        let (diagram_kind, scale) = match kind {
+            CodeBlockKind::FencedLang(info) => {
+                if let Some(scale) = parse_mermaid_info(info.as_ref()) {
+                    (DiagramKind::Mermaid, scale)
+                } else if let Some(scale) = parse_diagram_info(info.as_ref(), "wavedrom") {
+                    (DiagramKind::WaveDrom, scale)
+                } else {
+                    continue;
+                }
+            }
             CodeBlockKind::FencedSrc(path_range) => {
                 let path = Path::new(path_range.path.as_ref());
                 match path.extension().and_then(|ext| ext.to_str()) {
-                    Some("mermaid" | "mmd") => 100,
+                    Some("mermaid" | "mmd") => (DiagramKind::Mermaid, 100),
+                    Some("wavedrom") => (DiagramKind::WaveDrom, 100),
                     _ => continue,
                 }
             }
@@ -424,6 +467,7 @@ pub(crate) fn extract_mermaid_diagrams(
             ParsedMarkdownMermaidDiagram {
                 content_range: metadata.content_range.clone(),
                 contents: ParsedMarkdownMermaidDiagramContents {
+                    kind: diagram_kind,
                     contents: contents.into(),
                     scale,
                 },
@@ -529,10 +573,8 @@ pub(crate) fn render_mermaid_diagram(
                 code_view()
             } else {
                 let rasterized_scale = cached.map_or(1.0, |cached| cached.rasterized_scale);
-                let image_element =
-                    img(ImageSource::Render(render_image.clone())).with_fallback(|| {
-                        Label::new("Failed to Load Mermaid Diagram").into_any_element()
-                    });
+                let image_element = img(ImageSource::Render(render_image.clone()))
+                    .with_fallback(|| Label::new("Failed to Load Diagram").into_any_element());
                 let scroll_handle = markdown.update(cx, |markdown, _| {
                     markdown.mermaid_scroll_handle(source_offset)
                 });
@@ -885,8 +927,9 @@ fn render_mermaid_copy_button(
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedMermaidDiagram, MermaidDiagramCache, MermaidState, ParsedMarkdownMermaidDiagram,
-        ParsedMarkdownMermaidDiagramContents, extract_mermaid_diagrams, parse_mermaid_info,
+        CachedMermaidDiagram, DiagramKind, MermaidDiagramCache, MermaidState,
+        ParsedMarkdownMermaidDiagram, ParsedMarkdownMermaidDiagramContents,
+        extract_mermaid_diagrams, parse_mermaid_info,
     };
     use crate::{
         CodeBlockRenderer, CopyButtonVisibility, MERMAID_ZOOM_DEBOUNCE, Markdown, MarkdownElement,
@@ -1011,6 +1054,7 @@ mod tests {
 
     fn mermaid_contents(contents: &str) -> ParsedMarkdownMermaidDiagramContents {
         ParsedMarkdownMermaidDiagramContents {
+            kind: DiagramKind::Mermaid,
             contents: contents.to_string().into(),
             scale: 100,
         }
@@ -1035,6 +1079,17 @@ mod tests {
             .position(|diagram| diagram == &new_content)?;
         MermaidState::get_fallback_image(idx, old_full_order, new_full_order.len(), cache)
             .map(|(image, _)| image)
+    }
+
+    #[test]
+    fn test_render_wavedrom() {
+        let svg = super::render_wavedrom_to_svg(
+            r#"{ signal: [ { name: "clk", wave: "p..." }, { name: "req", wave: "0.1." } ] }"#,
+        )
+        .expect("valid WaveJSON renders");
+        assert!(svg.contains(r#"fill="white""#));
+        assert!(svg.contains("req"));
+        assert!(super::render_wavedrom_to_svg("not wave json").is_err());
     }
 
     #[test]
