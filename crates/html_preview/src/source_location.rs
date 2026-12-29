@@ -3,9 +3,9 @@
 
 use std::ops::{Range, RangeInclusive};
 
-/// How much of each end of a selection is searched for when it cannot be found whole, as when a
-/// script wrote part of it.
-const ANCHOR_CHARACTERS: usize = 30;
+/// How much of each end of a selection is searched for, at most and at least, when it cannot be
+/// found whole, as when a script wrote part of it.
+const ANCHOR_CHARACTERS: std::ops::RangeInclusive<usize> = 8..=30;
 
 /// Text without whitespace, which differs between a file and its rendering, that remembers the
 /// bytes of the file each of its bytes came from.
@@ -155,19 +155,24 @@ fn locate_in(text: &Text, needle: &str, before: &str) -> Option<Range<usize>> {
     if let Some(start) = text.find(needle, before) {
         return text.origin(start..start + needle.len());
     }
-    let head_end = needle
+    let boundaries = needle
         .char_indices()
-        .nth(ANCHOR_CHARACTERS)
-        .map(|(index, _)| index)?;
-    let tail_start = needle
-        .char_indices()
-        .nth_back(ANCHOR_CHARACTERS - 1)
-        .map(|(index, _)| index)?;
-    let head = needle.get(..head_end)?;
-    let tail = needle.get(tail_start..)?;
-    let start = text.find(head, before)?;
-    let tail_offset = text.characters.get(start..)?.find(tail)?;
-    text.origin(start..start + tail_offset + tail.len())
+        .map(|(index, _)| index)
+        .chain([needle.len()])
+        .collect::<Vec<_>>();
+    let characters = boundaries.len() - 1;
+    let lengths = || (*ANCHOR_CHARACTERS.start()..=characters.min(*ANCHOR_CHARACTERS.end())).rev();
+    // The longest end that is in the file, since either may run into the text that is not.
+    let start = lengths().find_map(|length| {
+        let head = needle.get(..*boundaries.get(length)?)?;
+        text.find(head, before)
+    })?;
+    let rest = text.characters.get(start..)?;
+    let end = lengths().find_map(|length| {
+        let tail = needle.get(*boundaries.get(characters - length)?..)?;
+        Some(start + rest.find(tail)? + tail.len())
+    })?;
+    text.origin(start..end)
 }
 
 /// The lines of `source`, counted from zero, that show `selected`, given the text the page
