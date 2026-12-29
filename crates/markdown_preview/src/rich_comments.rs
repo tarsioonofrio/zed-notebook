@@ -12,6 +12,7 @@ use gpui::{
     ParentElement as _, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
 use language::Point;
+use language::language_settings::SoftWrap;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownOptions, MarkdownStyle};
 use project::{Project, ProjectPath};
 use util::ResultExt as _;
@@ -173,6 +174,7 @@ fn block_line_text(content: &str, prefix: &str, is_first_line: bool) -> String {
 
 pub struct RichCommentsAddon {
     controller: Entity<RichComments>,
+    previous_soft_wrap: Option<SoftWrap>,
 }
 
 impl Addon for RichCommentsAddon {
@@ -523,7 +525,12 @@ fn enable(editor: &Entity<Editor>, cx: &mut App) {
     }
     let controller = cx.new(|cx| RichComments::new(editor, cx));
     editor.update(cx, |editor, cx| {
-        editor.register_addon(RichCommentsAddon { controller });
+        // Rendered text wraps at the editor's scroll width, so long lines must not widen it.
+        let previous_soft_wrap = editor.replace_soft_wrap_override(Some(SoftWrap::EditorWidth), cx);
+        editor.register_addon(RichCommentsAddon {
+            controller,
+            previous_soft_wrap,
+        });
         cx.notify();
     });
 }
@@ -559,15 +566,16 @@ pub fn is_enabled(editor: &Editor) -> bool {
 
 pub fn toggle_editor(editor: &Entity<Editor>, cx: &mut App) {
     let project_path = file_project_path(editor.read(cx), cx);
-    let controller = editor
+    let enabled = editor
         .read(cx)
         .addon::<RichCommentsAddon>()
-        .map(|addon| addon.controller.clone());
-    match controller {
-        Some(controller) => {
+        .map(|addon| (addon.controller.clone(), addon.previous_soft_wrap));
+    match enabled {
+        Some((controller, previous_soft_wrap)) => {
             controller.update(cx, |controller, cx| controller.clear(cx));
             editor.update(cx, |editor, cx| {
                 editor.unregister_addon::<RichCommentsAddon>();
+                editor.replace_soft_wrap_override(previous_soft_wrap, cx);
                 cx.notify();
             });
             if let Some(project_path) = project_path {

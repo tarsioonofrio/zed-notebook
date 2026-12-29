@@ -20,6 +20,17 @@ impl Editor {
         cx.notify();
     }
 
+    /// Sets or clears the soft wrap override, returning the previous one so it can be restored.
+    pub fn replace_soft_wrap_override(
+        &mut self,
+        mode: Option<language_settings::SoftWrap>,
+        cx: &mut Context<Self>,
+    ) -> Option<language_settings::SoftWrap> {
+        let previous = std::mem::replace(&mut self.soft_wrap_mode_override, mode);
+        cx.notify();
+        previous
+    }
+
     pub fn set_hard_wrap(&mut self, hard_wrap: Option<usize>, cx: &mut Context<Self>) {
         self.hard_wrap = hard_wrap;
         cx.notify();
