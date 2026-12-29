@@ -1,6 +1,7 @@
 use editor::{Editor, MultiBuffer};
 use gpui::{AnyElement, Entity, Modifiers};
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+use markdown_preview::rich_comments;
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
 use ui::{Tooltip, prelude::*, text_for_keystroke};
@@ -14,6 +15,27 @@ enum PreviewTarget {
 }
 
 impl QuickActionBar {
+    pub fn render_rich_comments_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.active_item.as_ref()?.act_as::<Editor>(cx)?;
+        // Markdown files have their own preview.
+        if MarkdownPreviewView::is_markdown_file(&editor, cx)
+            || !rich_comments::is_available(editor.read(cx), cx)
+        {
+            return None;
+        }
+
+        let button = IconButton::new("toggle-rich-comments", IconName::Book)
+            .icon_size(IconSize::Small)
+            .style(ButtonStyle::Subtle)
+            .toggle_state(rich_comments::is_enabled(editor.read(cx)))
+            .tooltip(|_window, cx| {
+                Tooltip::for_action("Rich Comments", &markdown_preview::ToggleRichComments, cx)
+            })
+            .on_click(move |_, _, cx| rich_comments::toggle_editor(&editor, cx));
+
+        Some(button.into_any_element())
+    }
+
     pub fn render_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Resolve against this toolbar's own pane item rather than the
         // workspace's focused item, so each pane's button reflects and

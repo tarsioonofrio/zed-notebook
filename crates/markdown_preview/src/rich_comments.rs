@@ -522,8 +522,9 @@ fn enable(editor: &Entity<Editor>, cx: &mut App) {
         return;
     }
     let controller = cx.new(|cx| RichComments::new(editor, cx));
-    editor.update(cx, |editor, _| {
+    editor.update(cx, |editor, cx| {
         editor.register_addon(RichCommentsAddon { controller });
+        cx.notify();
     });
 }
 
@@ -533,9 +534,30 @@ fn toggle(
     _window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
-        return;
+    if let Some(editor) = workspace.active_item_as::<Editor>(cx) {
+        toggle_editor(&editor, cx);
+    }
+}
+
+/// Whether the editor holds a single file in a language with comments to render.
+pub fn is_available(editor: &Editor, cx: &App) -> bool {
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return false;
     };
+    buffer
+        .read(cx)
+        .snapshot()
+        .language_scope_at(0usize)
+        .is_some_and(|scope| {
+            !scope.line_comment_prefixes().is_empty() || scope.block_comment().is_some()
+        })
+}
+
+pub fn is_enabled(editor: &Editor) -> bool {
+    editor.addon::<RichCommentsAddon>().is_some()
+}
+
+pub fn toggle_editor(editor: &Entity<Editor>, cx: &mut App) {
     let project_path = file_project_path(editor.read(cx), cx);
     let controller = editor
         .read(cx)
@@ -544,8 +566,9 @@ fn toggle(
     match controller {
         Some(controller) => {
             controller.update(cx, |controller, cx| controller.clear(cx));
-            editor.update(cx, |editor, _| {
-                editor.unregister_addon::<RichCommentsAddon>()
+            editor.update(cx, |editor, cx| {
+                editor.unregister_addon::<RichCommentsAddon>();
+                cx.notify();
             });
             if let Some(project_path) = project_path {
                 cx.default_global::<RichCommentFiles>()
@@ -554,7 +577,7 @@ fn toggle(
             }
         }
         None => {
-            enable(&editor, cx);
+            enable(editor, cx);
             if let Some(project_path) = project_path {
                 cx.default_global::<RichCommentFiles>()
                     .0

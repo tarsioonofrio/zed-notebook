@@ -640,6 +640,13 @@
     },
   },
   {
+    "context": "Editor && mode == full",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-k shift-v": "markdown::ToggleRichComments",
+    },
+  },
+  {
     "context": "Editor && extension == md",
     "use_key_equivalents": true,
     "bindings": {
