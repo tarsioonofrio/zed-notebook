@@ -2051,8 +2051,10 @@ impl Render for MarkdownPreviewView {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &markdown::Copy, _, cx| {
-                this.attach_source_to_copy(cx);
+            // The Markdown element handles the copy in the bubble phase and stops it there, so
+            // listen in the capture phase and attach the source after the copy has happened.
+            .capture_action(cx.listener(|_, _: &markdown::Copy, window, cx| {
+                cx.defer_in(window, |this, _, cx| this.attach_source_to_copy(cx));
             }))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_up))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_down))
