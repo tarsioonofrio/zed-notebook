@@ -26,6 +26,10 @@ use util::ResultExt as _;
 /// Replies to a selection query are told apart by this id; other requests count up from one.
 const SELECTION_REQUEST_ID: u64 = 0;
 
+const PAGE_SCRIPT: &str = include_str!("page_script.js");
+const SCRIPT_WORLD: &str = "zed-preview";
+const SCRIPT_BINDING: &str = "__zedPreview";
+
 const PROGRAMS: &[&str] = &[
     "chromium",
     "chromium-browser",
@@ -68,6 +72,26 @@ impl Viewport {
 pub enum BrowserEvent {
     Frame(Arc<RenderImage>),
     Selection(String),
+    /// The CSS name of the cursor the page wants under the pointer.
+    Cursor(String),
+    /// The user right-clicked and the page did not handle it itself.
+    ContextMenu {
+        context: i64,
+        editable: bool,
+        selected: bool,
+    },
+    /// The user pressed on a drop-down.
+    Select {
+        context: i64,
+        options: Vec<SelectOption>,
+    },
+}
+
+pub struct SelectOption {
+    pub label: String,
+    pub group: Option<String>,
+    pub disabled: bool,
+    pub selected: bool,
 }
 
 #[derive(Clone)]
@@ -90,6 +114,16 @@ impl Connection {
         if let Some(session_id) = &self.session_id {
             message["sessionId"] = json!(session_id);
         }
+        self.write(message);
+    }
+
+    /// Sends a request about the browser as a whole, rather than about the page.
+    fn send_to_browser(&self, method: &str, parameters: Value) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.write(json!({ "id": id, "method": method, "params": parameters }));
+    }
+
+    fn write(&self, message: Value) {
         let mut bytes = message.to_string().into_bytes();
         bytes.push(0);
         // The writer only stops once the browser is gone, which the reader reports.
@@ -142,12 +176,22 @@ impl Browser {
             .send("Runtime.evaluate", json!({ "expression": expression }));
     }
 
-    pub fn request_selection(&self) {
-        self.connection.send_with_id(
-            SELECTION_REQUEST_ID,
+    /// Runs `expression` in the script's world of the frame that reported `context`.
+    pub fn evaluate_in(&self, context: i64, expression: &str) {
+        self.connection.send(
             "Runtime.evaluate",
-            json!({ "expression": "String(window.getSelection())", "returnByValue": true }),
+            json!({ "expression": expression, "contextId": context }),
         );
+    }
+
+    pub fn request_selection(&self, context: Option<i64>) {
+        let mut parameters =
+            json!({ "expression": "String(window.getSelection())", "returnByValue": true });
+        if let Some(context) = context {
+            parameters["contextId"] = json!(context);
+        }
+        self.connection
+            .send_with_id(SELECTION_REQUEST_ID, "Runtime.evaluate", parameters);
     }
 
     pub fn dispatch_mouse(&self, parameters: Value) {
@@ -319,8 +363,20 @@ pub fn launch(
     browser
         .connection
         .send("Target.activateTarget", json!({ "targetId": target_id }));
+    browser
+        .connection
+        .send("Target.setDiscoverTargets", json!({ "discover": true }));
     browser.connection.session_id = Some(session_id);
     browser.connection.send("Page.enable", json!({}));
+    browser.connection.send("Runtime.enable", json!({}));
+    browser.connection.send(
+        "Runtime.addBinding",
+        json!({ "name": SCRIPT_BINDING, "executionContextName": SCRIPT_WORLD }),
+    );
+    browser.connection.send(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": PAGE_SCRIPT, "worldName": SCRIPT_WORLD }),
+    );
     browser.connection.send("Page.bringToFront", json!({}));
     browser
         .connection
@@ -333,7 +389,7 @@ pub fn launch(
     let connection = browser.connection.clone();
     std::thread::Builder::new()
         .name("html-preview-reader".into())
-        .spawn(move || read_events(reader, connection, events))?;
+        .spawn(move || read_events(reader, connection, target_id, events))?;
 
     Ok((browser, receiver))
 }
@@ -341,8 +397,10 @@ pub fn launch(
 fn read_events(
     mut reader: BufReader<PipeReader>,
     connection: Connection,
+    target_id: String,
     events: UnboundedSender<BrowserEvent>,
 ) {
+    let mut page_url = String::new();
     // Reading fails once the browser exits; dropping `events` then tells the view.
     while let Some(message) = read_message(&mut reader).log_err() {
         let parameters = &message["params"];
@@ -362,6 +420,36 @@ fn read_events(
                     .as_str()
                     .and_then(|data| decode_frame(data).log_err())
                     .map(BrowserEvent::Frame)
+            }
+            Some("Runtime.bindingCalled") => parse_report(parameters).log_err(),
+            Some("Page.frameNavigated") if parameters["frame"]["parentId"].is_null() => {
+                page_url = parameters["frame"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                // The previous page's cursor no longer applies.
+                Some(BrowserEvent::Cursor("default".to_string()))
+            }
+            // There is only one view, so a link meant for a new tab opens in this one.
+            Some("Page.windowOpen") => {
+                if let Some(url) = parameters["url"].as_str()
+                    && may_follow(&page_url, url)
+                {
+                    connection.send("Page.navigate", json!({ "url": url }));
+                }
+                None
+            }
+            Some("Target.targetCreated") => {
+                let target = &parameters["targetInfo"];
+                if target["type"] == "page" && target["openerId"] == target_id.as_str() {
+                    connection.send_to_browser(
+                        "Target.closeTarget",
+                        json!({ "targetId": target["targetId"] }),
+                    );
+                    connection
+                        .send_to_browser("Target.activateTarget", json!({ "targetId": target_id }));
+                }
+                None
             }
             // An open dialog blocks the page, and there is nowhere to show it.
             Some("Page.javascriptDialogOpening") => {
@@ -383,6 +471,53 @@ fn read_events(
     }
 }
 
+/// `Page.navigate` is not bound by the rules that stop a web page from opening local files, so
+/// they are applied here.
+fn may_follow(from: &str, to: &str) -> bool {
+    to.starts_with("http://")
+        || to.starts_with("https://")
+        || (to.starts_with("file:") && from.starts_with("file:"))
+}
+
+fn parse_report(parameters: &Value) -> Result<BrowserEvent> {
+    let context = parameters["executionContextId"]
+        .as_i64()
+        .context("a page report without a context")?;
+    let payload = parameters["payload"]
+        .as_str()
+        .context("a page report without a payload")?;
+    let report: Value = serde_json::from_str(payload)?;
+    let flag = |value: &Value| value.as_bool().unwrap_or_default();
+    Ok(match report["kind"].as_str() {
+        Some("cursor") => BrowserEvent::Cursor(
+            report["cursor"]
+                .as_str()
+                .context("a cursor report without a cursor")?
+                .to_string(),
+        ),
+        Some("menu") => BrowserEvent::ContextMenu {
+            context,
+            editable: flag(&report["editable"]),
+            selected: flag(&report["selected"]),
+        },
+        Some("select") => BrowserEvent::Select {
+            context,
+            options: report["options"]
+                .as_array()
+                .context("a drop-down report without options")?
+                .iter()
+                .map(|option| SelectOption {
+                    label: option["label"].as_str().unwrap_or_default().to_string(),
+                    group: option["group"].as_str().map(str::to_string),
+                    disabled: flag(&option["disabled"]),
+                    selected: flag(&option["selected"]),
+                })
+                .collect(),
+        },
+        _ => bail!("unknown page report: {payload}"),
+    })
+}
+
 fn decode_frame(data: &str) -> Result<Arc<RenderImage>> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
     let mut pixels = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)?.into_rgba8();
@@ -391,4 +526,42 @@ fn decode_frame(data: &str) -> Result<Arc<RenderImage>> {
         pixel.swap(0, 2);
     }
     Ok(Arc::new(RenderImage::new(smallvec![Frame::new(pixels)])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_pages_cannot_be_followed_into_local_files() {
+        assert!(may_follow("file:///a.html", "file:///b.html"));
+        assert!(may_follow("file:///a.html", "https://example.com/"));
+        assert!(!may_follow("https://example.com/", "file:///etc/passwd"));
+        assert!(!may_follow("file:///a.html", "about:blank"));
+        assert!(!may_follow("file:///a.html", "javascript:alert(1)"));
+    }
+
+    #[test]
+    fn parses_page_reports() -> Result<()> {
+        let report =
+            |payload: &str| parse_report(&json!({ "executionContextId": 3, "payload": payload }));
+        assert!(matches!(
+            report(r#"{"kind":"menu","editable":true,"selected":false}"#)?,
+            BrowserEvent::ContextMenu {
+                context: 3,
+                editable: true,
+                selected: false
+            }
+        ));
+        let BrowserEvent::Select { options, .. } = report(
+            r#"{"kind":"select","options":[{"label":"a","group":"g","disabled":false,"selected":true}]}"#,
+        )?
+        else {
+            bail!("not a drop-down report");
+        };
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].group.as_deref(), Some("g"));
+        assert!(report(r#"{"kind":"other"}"#).is_err());
+        Ok(())
+    }
 }

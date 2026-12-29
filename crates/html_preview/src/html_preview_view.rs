@@ -4,20 +4,21 @@ use std::sync::Arc;
 use file_icons::FileIcons;
 use futures::StreamExt as _;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, ImageSource,
-    IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent,
-    Styled, Subscription, Task, Window, canvas, div, img,
+    Anchor, App, Bounds, ClipboardItem, Context, CursorStyle, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, ImageSource, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, RenderImage, ScrollEvent, Styled, Subscription, Task, WeakEntity, Window,
+    anchored, canvas, deferred, div, img,
 };
 use language::{Buffer, BufferEvent};
 use multi_buffer::MultiBuffer;
 use serde_json::{Value, json};
-use ui::prelude::*;
+use ui::{ContextMenu, prelude::*};
 use util::ResultExt as _;
 use workspace::item::Item;
 use workspace::{Pane, Workspace};
 
-use crate::chromium::{self, Browser, BrowserEvent, Viewport};
+use crate::chromium::{self, Browser, BrowserEvent, SelectOption, Viewport};
 use crate::{GoBack, GoForward, OpenPreview, OpenPreviewToTheSide, Reload};
 
 pub struct HtmlPreviewView {
@@ -30,6 +31,12 @@ pub struct HtmlPreviewView {
     frame: Option<Arc<RenderImage>>,
     error: Option<SharedString>,
     session: Option<Task<()>>,
+    cursor: CursorStyle,
+    /// The last known mouse position, where menus the page asks for are opened.
+    pointer: Point<Pixels>,
+    /// Whether the page saw the left button go down, and so is owed its release.
+    left_pressed: bool,
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -54,6 +61,10 @@ impl HtmlPreviewView {
             frame: None,
             error: None,
             session: None,
+            cursor: CursorStyle::Arrow,
+            pointer: Point::default(),
+            left_pressed: false,
+            context_menu: None,
             _subscriptions: [buffer_subscription, release_subscription],
         }
     }
@@ -153,6 +164,18 @@ impl HtmlPreviewView {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
                     }
+                    BrowserEvent::Cursor(name) => {
+                        this.cursor = cursor_style(&name);
+                        cx.notify();
+                    }
+                    BrowserEvent::ContextMenu {
+                        context,
+                        editable,
+                        selected,
+                    } => this.show_context_menu(context, editable, selected, window, cx),
+                    BrowserEvent::Select { context, options } => {
+                        this.show_options(context, options, window, cx)
+                    }
                 });
                 if updated.is_err() {
                     return;
@@ -165,6 +188,130 @@ impl HtmlPreviewView {
             })
             .log_err();
         }));
+    }
+
+    fn paste(&self, cx: &App) {
+        if let Some(browser) = &self.browser
+            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+        {
+            browser.insert_text(&text);
+        }
+    }
+
+    fn show_menu(
+        &mut self,
+        menu: Entity<ContextMenu>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, window, cx| {
+                if menu.focus_handle(cx).contains_focused(window, cx) {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.context_menu = None;
+                cx.notify();
+            });
+        self.context_menu = Some((menu, self.pointer, subscription));
+        cx.notify();
+    }
+
+    fn show_context_menu(
+        &mut self,
+        context: i64,
+        editable: bool,
+        selected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            menu.context(focus_handle)
+                .entry(
+                    "Back",
+                    Some(Box::new(GoBack)),
+                    on_browser(&view, |browser, _| browser.go_back()),
+                )
+                .entry(
+                    "Forward",
+                    Some(Box::new(GoForward)),
+                    on_browser(&view, |browser, _| browser.go_forward()),
+                )
+                .entry(
+                    "Reload",
+                    Some(Box::new(Reload)),
+                    on_browser(&view, |browser, _| browser.reload()),
+                )
+                .separator()
+                .when(editable && selected, |menu| {
+                    menu.entry(
+                        "Cut",
+                        None,
+                        on_browser(&view, move |browser, _| {
+                            browser.request_selection(Some(context));
+                            browser.evaluate_in(context, "document.execCommand('delete')");
+                        }),
+                    )
+                })
+                .when(selected, |menu| {
+                    menu.entry(
+                        "Copy",
+                        None,
+                        on_browser(&view, move |browser, _| {
+                            browser.request_selection(Some(context));
+                        }),
+                    )
+                })
+                .when(editable, |menu| {
+                    let view = view.clone();
+                    menu.entry("Paste", None, move |_, cx| {
+                        view.update(cx, |view, cx| view.paste(cx)).log_err();
+                    })
+                })
+                .entry(
+                    "Select All",
+                    None,
+                    on_browser(&view, move |browser, _| {
+                        browser.evaluate_in(context, "document.execCommand('selectAll')");
+                    }),
+                )
+        });
+        self.show_menu(menu, window, cx);
+    }
+
+    fn show_options(
+        &mut self,
+        context: i64,
+        options: Vec<SelectOption>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            let mut current_group = None;
+            for (index, option) in options.into_iter().enumerate() {
+                if option.group != current_group {
+                    if let Some(group) = &option.group {
+                        menu = menu.header(group.clone());
+                    }
+                    current_group = option.group;
+                }
+                menu = menu.toggleable_entry_disabled_when(
+                    option.label,
+                    option.selected,
+                    option.disabled,
+                    IconPosition::Start,
+                    None,
+                    on_browser(&view, move |browser, _| {
+                        browser.evaluate_in(context, &format!("zedChooseOption({index})"));
+                    }),
+                );
+            }
+            menu
+        });
+        self.show_menu(menu, window, cx);
     }
 
     fn mouse_event(
@@ -198,6 +345,8 @@ impl HtmlPreviewView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.pointer = event.position;
+        self.left_pressed |= event.button == MouseButton::Left;
         self.mouse_event(
             "mousePressed",
             event.position,
@@ -208,6 +357,10 @@ impl HtmlPreviewView {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        // A click on one of our menus also counts as a release outside of the page.
+        if event.button == MouseButton::Left && !std::mem::take(&mut self.left_pressed) {
+            return;
+        }
         self.mouse_event(
             "mouseReleased",
             event.position,
@@ -218,6 +371,7 @@ impl HtmlPreviewView {
     }
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.pointer = event.position;
         self.mouse_event(
             "mouseMoved",
             event.position,
@@ -244,27 +398,31 @@ impl HtmlPreviewView {
         cx.stop_propagation();
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed into an open menu bubble through here.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
         let Some(browser) = &self.browser else {
             return;
         };
         let keystroke = &event.keystroke;
         let shortcut = keystroke.modifiers.secondary(cx);
         if shortcut && keystroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                browser.insert_text(&text);
-            }
+            self.paste(cx);
         } else {
             if shortcut && matches!(keystroke.key.as_str(), "c" | "x") {
-                browser.request_selection();
+                browser.request_selection(None);
             }
             browser.dispatch_key(key_event("keyDown", keystroke, shortcut));
         }
         cx.stop_propagation();
     }
 
-    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(browser) = &self.browser {
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_handle.is_focused(window)
+            && let Some(browser) = &self.browser
+        {
             browser.dispatch_key(key_event("keyUp", &event.keystroke, false));
             cx.stop_propagation();
         }
@@ -342,6 +500,48 @@ impl HtmlPreviewView {
                 Self::open_preview_to_the_side_of_pane(workspace, buffer, pane, window, cx);
             }
         });
+    }
+}
+
+/// A menu entry handler that does something with the preview's browser.
+fn on_browser(
+    view: &WeakEntity<HtmlPreviewView>,
+    action: impl Fn(&Browser, &mut App) + 'static,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let view = view.clone();
+    move |_, cx| {
+        view.update(cx, |view, cx| {
+            if let Some(browser) = &view.browser {
+                action(browser, cx);
+            }
+        })
+        .log_err();
+    }
+}
+
+fn cursor_style(css: &str) -> CursorStyle {
+    match css {
+        "pointer" => CursorStyle::PointingHand,
+        "text" => CursorStyle::IBeam,
+        "vertical-text" => CursorStyle::IBeamCursorForVerticalLayout,
+        "crosshair" => CursorStyle::Crosshair,
+        "grab" => CursorStyle::OpenHand,
+        "grabbing" => CursorStyle::ClosedHand,
+        "not-allowed" | "no-drop" => CursorStyle::OperationNotAllowed,
+        "alias" => CursorStyle::DragLink,
+        "copy" => CursorStyle::DragCopy,
+        "context-menu" => CursorStyle::ContextualMenu,
+        "col-resize" => CursorStyle::ResizeColumn,
+        "row-resize" => CursorStyle::ResizeRow,
+        "e-resize" => CursorStyle::ResizeRight,
+        "w-resize" => CursorStyle::ResizeLeft,
+        "n-resize" => CursorStyle::ResizeUp,
+        "s-resize" => CursorStyle::ResizeDown,
+        "ew-resize" => CursorStyle::ResizeLeftRight,
+        "ns-resize" => CursorStyle::ResizeUpDown,
+        "nwse-resize" | "nw-resize" | "se-resize" => CursorStyle::ResizeUpLeftDownRight,
+        "nesw-resize" | "ne-resize" | "sw-resize" => CursorStyle::ResizeUpRightDownLeft,
+        _ => CursorStyle::Arrow,
     }
 }
 
@@ -424,6 +624,7 @@ impl Render for HtmlPreviewView {
             .relative()
             .size_full()
             .overflow_hidden()
+            .cursor(self.cursor)
             .bg(cx.theme().colors().editor_background)
             .on_action(cx.listener(|this, _: &Reload, _, _| this.reload()))
             .on_action(cx.listener(|this, _: &GoBack, _, _| {
@@ -465,6 +666,15 @@ impl Render for HtmlPreviewView {
                 }
                 (None, None) => this.child(div().p_4().child("Loading page…")),
             })
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
     }
 }
 
